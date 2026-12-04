@@ -16,6 +16,12 @@ import Foundation
 /// a sequence) and carry their [`EcoreCollectionKind`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ecorecollectionkind/), objects are compared
 /// by identity, and numbers compare by value across integer and real
 /// representations.
+///
+/// Numbers include the arbitrary precision [`EBigInteger`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ebiginteger/)
+/// and [`EBigDecimal`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ebigdecimal/)
+/// values that model attributes can hold. They equal and order exactly with any other
+/// number, as [`EcoreNumber`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ecorenumber/)
+/// orders them.
 public enum AQLValues {
 
     // MARK: Collections
@@ -99,6 +105,7 @@ public enum AQLValues {
         if let double = numericValue(value) { return AnyHashable(double) }
         if let string = value as? String { return AnyHashable(string) }
         if let bool = value as? Bool { return AnyHashable(bool) }
+        if EcoreNumber.isArbitraryPrecision(value) { return EcoreNumber.double(value).map { AnyHashable($0) } }
         return nil
     }
 
@@ -110,6 +117,14 @@ public enum AQLValues {
     /// their numeric values match, collections are equal when their elements
     /// are pairwise equal, and other values are equal when they have the same
     /// type and compare equal.
+    ///
+    /// Two integers that ``integer(_:)`` converts are equal when their `Int` values are, and
+    /// two numbers that ``numericValue(_:)`` converts when their `Double` values are, so that
+    /// an `Int` equals a `Double` when the `Double` nearest to the `Int` does. An arbitrary
+    /// precision `EBigInteger` or `EBigDecimal` equals another number when their exact values
+    /// are the same, as ``compare(_:_:)`` finds them: the `EBigDecimal` 0.1 does not equal the
+    /// `Double` 0.1, whose exact value is slightly larger. A value that is not a number value
+    /// (NaN) equals no number.
     ///
     /// - Parameters:
     ///   - lhs: The left value.
@@ -128,11 +143,17 @@ public enum AQLValues {
         }
         if let left = integer(lhs), let right = integer(rhs) { return left == right }
         if let left = numericValue(lhs), let right = numericValue(rhs) { return left == right }
-        return sameTypeEqual(lhs, rhs)
+        return sameTypeEqual(lhs, rhs) ?? (AQLNumbers.order(lhs, rhs) == .orderedSame)
     }
 
-    private static func sameTypeEqual<T: EcoreValue>(_ lhs: T, _ rhs: any EcoreValue) -> Bool {
-        guard let rhs = rhs as? T else { return false }
+    /// Compares two values of the same type.
+    ///
+    /// - Parameters:
+    ///   - lhs: The left value.
+    ///   - rhs: The right value.
+    /// - Returns: Whether the values are equal, or nil if the right value has another type.
+    private static func sameTypeEqual<T: EcoreValue>(_ lhs: T, _ rhs: any EcoreValue) -> Bool? {
+        guard let rhs = rhs as? T else { return nil }
         return lhs == rhs
     }
 
@@ -140,19 +161,32 @@ public enum AQLValues {
 
     /// Whether the value is an integer or real number.
     ///
+    /// Integers and reals of every fixed-width type that ``integer(_:)`` and
+    /// ``numericValue(_:)`` accept are numbers, and so are arbitrary precision
+    /// `EBigInteger` and `EBigDecimal` values.
+    ///
     /// - Parameter value: The value to inspect.
+    /// - Returns: `true` if the value is a number.
     public static func isNumber(_ value: (any EcoreValue)?) -> Bool {
-        numericValue(value) != nil
+        if numericValue(value) != nil { return true }
+        guard let value else { return false }
+        return EcoreNumber.isArbitraryPrecision(value)
     }
 
     /// The value as an `Int`, if it is an integral number type.
     ///
+    /// An `Int`, `Int16` or `Int8` is converted, and so is an `Int64` within the range of
+    /// `Int`. An integer beyond the range of `Int`, such as an `Int64` where `Int` has 32 bits,
+    /// is not, and neither is an arbitrary precision `EBigInteger`, although ``isNumber(_:)``
+    /// counts it as a number; [`EcoreNumber.int(_:)`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ecorenumber/int(_:))
+    /// converts an integer if it is within the range of `Int`.
+    ///
     /// - Parameter value: The value to convert.
-    /// - Returns: The integer, or nil for non-integers.
+    /// - Returns: The integer, or nil for non-integers and for integers that are not converted.
     public static func integer(_ value: (any EcoreValue)?) -> Int? {
         switch value {
         case let value as Int: return value
-        case let value as Int64: return Int(value)
+        case let value as Int64: return Int(exactly: value)
         case let value as Int16: return Int(value)
         case let value as Int8: return Int(value)
         default: return nil
@@ -161,13 +195,23 @@ public enum AQLValues {
 
     /// The value as a `Double`, if it is a numeric type.
     ///
+    /// An integer of a type that ``integer(_:)`` converts, a `Double` and a `Float` are
+    /// converted. Where `Int` has 32 bits, an `Int64` beyond the range of `Int` converts to
+    /// the `Double` nearest to it. An arbitrary precision `EBigInteger` or `EBigDecimal` is
+    /// not, although ``isNumber(_:)`` counts it as a number; [`EcoreNumber.double(_:)`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ecorenumber/double(_:))
+    /// gives the `Double` nearest to it, and ``compare(_:_:)`` and ``areEqual(_:_:)`` compare
+    /// it exactly.
+    ///
     /// - Parameter value: The value to convert.
-    /// - Returns: The real, or nil for non-numbers.
+    /// - Returns: The real, or nil for non-numbers and for arbitrary precision numbers.
     public static func numericValue(_ value: (any EcoreValue)?) -> Double? {
         if let int = integer(value) { return Double(int) }
         switch value {
         case let value as Double: return value
         case let value as Float: return Double(value)
+        #if _pointerBitWidth(_32)
+            case let value as Int64: return Double(value)
+        #endif
         default: return nil
         }
     }
@@ -175,6 +219,15 @@ public enum AQLValues {
     // MARK: Ordering
 
     /// Orders two values of the same comparable kind (numbers, strings, booleans).
+    ///
+    /// Two integers that ``integer(_:)`` converts order as their `Int` values do, and two
+    /// numbers that ``numericValue(_:)`` converts as their `Double` values do, so that an
+    /// `Int` orders with a `Double` as the `Double` nearest to the `Int` does; a value that is
+    /// not a number value (NaN) gives `ComparisonResult.orderedDescending` beside such a
+    /// number. An arbitrary precision `EBigInteger` or `EBigDecimal` orders exactly with any
+    /// other number, as
+    /// [`EcoreNumber.compare(_:_:)`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ecorenumber/compare(_:_:))
+    /// orders them, and has no order beside a NaN.
     ///
     /// - Parameters:
     ///   - lhs: The left value.
@@ -193,7 +246,7 @@ public enum AQLValues {
         if let left = lhs as? Bool, let right = rhs as? Bool {
             return left == right ? .orderedSame : (!left ? .orderedAscending : .orderedDescending)
         }
-        return nil
+        return AQLNumbers.order(lhs, rhs)
     }
 
     // MARK: Formatting

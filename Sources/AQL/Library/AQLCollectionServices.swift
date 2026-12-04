@@ -153,6 +153,17 @@ public struct AQLCollectionServices: AQLServiceProvider {
         return items
     }
 
+    /// The largest or the smallest element of a collection of numbers, as `max` and `min` give it.
+    ///
+    /// Integers give the integer chosen, and integers and real numbers give the real number
+    /// chosen, as a `Double`. A collection that holds an arbitrary precision number gives the
+    /// number that ``AQLNumbers/extreme(of:wantsMax:)`` chooses, by exact values.
+    ///
+    /// - Parameters:
+    ///   - call: The call of `max` or `min`.
+    ///   - wantsMax: Whether the largest element is chosen.
+    /// - Returns: The element chosen, or null for an empty collection.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if an element is not a number.
     private static func extreme(_ call: AQLServiceCall, wantsMax: Bool) throws -> (any EcoreValue)? {
         let items = try numbers(call.receiverElements(), call.name)
         guard var best = items.first else { return nil }
@@ -165,7 +176,27 @@ public struct AQLCollectionServices: AQLServiceProvider {
                 best = item
             }
         }
-        return allIntegers ? best : AQLValues.numericValue(best)
+        if allIntegers { return best }
+        if items.contains(where: EcoreNumber.isArbitraryPrecision) {
+            return try AQLNumbers.extreme(of: items, wantsMax: wantsMax)
+        }
+        return AQLValues.numericValue(best)
+    }
+
+    /// The sum of integers that ``AQLValues/integer(_:)`` converts.
+    ///
+    /// - Parameter values: The integers.
+    /// - Returns: The `Int` sum, or the exact sum, as ``AQLNumbers/sum(_:)`` gives it, if a
+    ///   partial sum is beyond the range of `Int`.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if a value is not a number that the sum adds.
+    private static func integerSum(_ values: [any EcoreValue]) throws -> any EcoreValue {
+        var total = 0
+        for value in values.compactMap({ AQLValues.integer($0) }) {
+            let (sum, overflow) = total.addingReportingOverflow(value)
+            guard !overflow else { return try AQLNumbers.sum(values) }
+            total = sum
+        }
+        return total
     }
 
     @MainActor
@@ -240,8 +271,9 @@ public struct AQLCollectionServices: AQLServiceProvider {
             }
             let values = try Self.numbers(items, call.name)
             if values.allSatisfy({ AQLValues.integer($0) != nil }) {
-                return values.compactMap { AQLValues.integer($0) }.reduce(0, +)
+                return try Self.integerSum(values)
             }
+            if values.contains(where: EcoreNumber.isArbitraryPrecision) { return try AQLNumbers.sum(values) }
             return values.compactMap { AQLValues.numericValue($0) }.reduce(0, +)
         }
         add(["min"]) { try Self.extreme($0, wantsMax: false) }

@@ -752,6 +752,9 @@ struct AQLValueType: Hashable {
 
     /// Determines the type of a value.
     ///
+    /// Integers of every integer type, including `EBigInteger`, are named `Integer`, and real
+    /// numbers of every floating point type, including `EBigDecimal`, are named `Real`.
+    ///
     /// - Parameter value: The value.
     init(of value: (any EcoreValue)?) {
         isObject = value is any EObject
@@ -761,7 +764,8 @@ struct AQLValueType: Hashable {
         case is String: name = AQLBuiltInType.string
         case is Bool: name = AQLBuiltInType.boolean
         case is Double, is Float: name = AQLBuiltInType.real
-        case let value? where AQLValues.integer(value) != nil: name = AQLBuiltInType.integer
+        case let value? where EcoreNumber.kind(of: value) == .integer: name = AQLBuiltInType.integer
+        case let value? where EcoreNumber.kind(of: value) == .real: name = AQLBuiltInType.real
         case let value? where AQLValues.kind(of: value) != nil:
             name = AQLValues.kind(of: value)?.rawValue ?? String(describing: type(of: value))
         case let value?: name = String(describing: type(of: value))

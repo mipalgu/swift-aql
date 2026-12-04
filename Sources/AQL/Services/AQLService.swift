@@ -158,10 +158,21 @@ public struct AQLServiceCall: Sendable {
 
     /// The argument at the given position as an integer.
     ///
+    /// An integer of any integer type within the range of `Int` is accepted, including an
+    /// arbitrary precision `EBigInteger`.
+    ///
     /// - Parameter index: The zero-based argument position.
-    /// - Throws: ``AQLExecutionError/typeError(_:)`` if the argument is not an integer.
+    /// - Returns: The integer.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if the argument is not an integer, or
+    ///   ``AQLExecutionError/invalidOperation(_:)`` if it is an integer beyond the range of `Int`.
     public func integer(_ index: Int) throws -> Int {
         guard let value = AQLValues.integer(argument(index)) else {
+            if let argument = argument(index), EcoreNumber.kind(of: argument) == .integer {
+                if let value = EcoreNumber.int(argument) { return value }
+                throw AQLExecutionError.invalidOperation(
+                    "\(name) requires an integer argument within the range of \(AQLBuiltInType.integer)"
+                        + " at position \(index + 1)")
+            }
             throw AQLExecutionError.typeError("\(name) requires an integer argument at position \(index + 1)")
         }
         return value

@@ -102,14 +102,22 @@ public struct AQLTypeDescriptor: EcoreValue {
         return matchesPrimitive(value)
     }
 
+    /// Whether a value that is not a model object has this type.
+    ///
+    /// Every integer, of any integer type including `EBigInteger`, has each of the
+    /// ``AQLBuiltInType/integers`` types, and every real number, of any floating point type or
+    /// an `EBigDecimal`, has each of the ``AQLBuiltInType/reals`` types, as
+    /// [`EcoreNumber.kind(of:)`](https://mipalgu.github.io/swift-ecore/documentation/emfbase/ecorenumber/kind(of:))
+    /// classifies them.
+    ///
+    /// - Parameter value: The value to test.
+    /// - Returns: `true` if the value has this type.
     private func matchesPrimitive(_ value: any EcoreValue) -> Bool {
         if typeName == AQLBuiltInType.any { return true }
         if AQLBuiltInType.strings.contains(typeName) { return value is String }
         if AQLBuiltInType.booleans.contains(typeName) { return value is Bool }
-        if AQLBuiltInType.integers.contains(typeName) { return AQLValues.integer(value) != nil }
-        if AQLBuiltInType.reals.contains(typeName) {
-            return value is Double || value is Float
-        }
+        if AQLBuiltInType.integers.contains(typeName) { return EcoreNumber.kind(of: value) == .integer }
+        if AQLBuiltInType.reals.contains(typeName) { return EcoreNumber.kind(of: value) == .real }
         if AQLBuiltInType.collections.contains(typeName) { return AQLValues.elements(of: value) != nil }
         return Self.typeNames(of: value).own == typeName
     }

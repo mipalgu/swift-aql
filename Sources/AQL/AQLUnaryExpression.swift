@@ -109,7 +109,9 @@ public struct AQLUnaryExpression: AQLExpression {
     /// Evaluates numeric negation (unary minus).
     ///
     /// Returns the numeric negation of the operand.
-    /// Supports both integer and floating-point values.
+    /// Supports both integer and floating-point values. The negation of the smallest `Int` is
+    /// exact, an `EBigInteger`, and arbitrary precision `EBigInteger` and `EBigDecimal` values
+    /// negate exactly.
     ///
     /// - Parameter value: The value to negate
     /// - Returns: The negated numeric value
@@ -119,12 +121,16 @@ public struct AQLUnaryExpression: AQLExpression {
             return nil
         }
 
-        if let intValue = value as? Int {
+        if let intValue = value as? Int, intValue != .min {
             return -intValue
         }
 
         if let doubleValue = value as? Double {
             return -doubleValue
+        }
+
+        if let negation = AQLNumbers.negation(value) {
+            return negation
         }
 
         throw AQLExecutionError.typeError("Cannot negate non-numeric value: \(type(of: value))")
