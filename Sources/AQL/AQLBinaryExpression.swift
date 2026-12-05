@@ -42,6 +42,20 @@ import Foundation
 ///   a collection of the kind of the left operand: `Sequence{'a', 'b', 'a'} - Sequence{'a'}`
 ///   is `Sequence{'b'}`
 ///
+/// ### Numbers
+/// - Two `Int` operands give an `Int`, and an `Int` with a `Double` gives a `Double`. A
+///   result beyond the range of `Int`, such as one more than the largest `Int`, is exact
+///   instead: an `EBigInteger`, which ``AQLValues/integer(_:)`` describes.
+/// - Arbitrary precision `EBigInteger` and `EBigDecimal` operands, which model attributes can
+///   hold, compute as the OCL operations of swift-ecore compute them: exactly with integers
+///   and decimal numbers, where an integer result is an `Int` within the range of `Int` and
+///   an `EBigInteger` beyond it, and integers and decimal numbers combine as decimal numbers.
+///   Beside a `Double`, an `EBigInteger` computes as a `Double`, and an `EBigDecimal` as a
+///   decimal number unless the `Double` or the result is an infinity, not a number value
+///   (NaN) or beyond the range of decimal numbers, which gives the IEEE `Double` result.
+/// - Arbitrary precision numbers compare exactly with any other number, and a comparison with
+///   a NaN is `false`.
+///
 /// Adding a collection to a value that is neither a collection nor a string, or subtracting
 /// anything other than a collection from a collection, is a type error. A null operand of
 /// `+` counts as empty text, so that `'x' + null` and `null + 'x'` are `'x'` and
@@ -362,14 +376,17 @@ public struct AQLBinaryExpression: AQLExpression {
     /// that of the right one, in the ``AQLOptions/textForm`` of the context. Otherwise two
     /// collections are concatenated into a collection of the kind of the left operand, so
     /// that an ordered set or a set leaves out elements it already holds, and two numbers
-    /// are added.
+    /// are added: two `Int` values give an `Int`, or the exact sum if it is beyond the range of
+    /// `Int`, and an arbitrary precision operand gives the sum that ``AQLNumbers`` describes.
     ///
     /// - Parameters:
     ///   - left: The left operand.
     ///   - right: The right operand.
     ///   - context: The context whose options shape the result.
     /// - Returns: The sum, concatenated text or concatenated collection.
-    /// - Throws: ``AQLExecutionError/typeError(_:)`` for any other combination of operands.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` for any other combination of operands,
+    ///   or ``AQLExecutionError/invalidOperation(_:)`` if an `EBigDecimal` cannot hold the
+    ///   exact sum of integers and decimal numbers.
     @MainActor
     private static func sum(
         _ left: any EcoreValue, _ right: any EcoreValue, in context: AQLExecutionContext
@@ -384,28 +401,35 @@ public struct AQLBinaryExpression: AQLExpression {
 
         // Numeric addition
         if let leftInt = left as? Int, let rightInt = right as? Int {
-            return leftInt + rightInt
+            let (sum, overflow) = leftInt.addingReportingOverflow(rightInt)
+            return overflow ? try AQLNumbers.overflowed(.addition, leftInt, rightInt) : sum
         }
 
         if let leftDouble = Self.asDouble(left), let rightDouble = Self.asDouble(right) {
             return leftDouble + rightDouble
         }
 
-        throw AQLExecutionError.typeError("Cannot add \(type(of: left)) and \(type(of: right))")
+        let typeError = AQLExecutionError.typeError("Cannot add \(type(of: left)) and \(type(of: right))")
+        if let sum = try AQLNumbers.exactly(.addition, left, right, zeroDivisor: typeError) { return sum }
+        throw typeError
     }
 
     /// The value of `left - right`.
     ///
     /// For two collections, the result holds the elements of the left operand that the right
     /// operand does not hold, every occurrence of them included, in a collection of the kind
-    /// of the left operand. Two numbers are subtracted.
+    /// of the left operand. Two numbers are subtracted: two `Int` values give an `Int`, or the
+    /// exact difference if it is beyond the range of `Int`, and an arbitrary precision operand
+    /// gives the difference that ``AQLNumbers`` describes.
     ///
     /// - Parameters:
     ///   - left: The left operand.
     ///   - right: The right operand.
     ///   - context: The context whose options shape a collection result.
     /// - Returns: The difference.
-    /// - Throws: ``AQLExecutionError/typeError(_:)`` for any other combination of operands.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` for any other combination of operands,
+    ///   or ``AQLExecutionError/invalidOperation(_:)`` if an `EBigDecimal` cannot hold the
+    ///   exact difference of integers and decimal numbers.
     @MainActor
     static func difference(
         _ left: any EcoreValue, _ right: any EcoreValue, in context: AQLExecutionContext
@@ -415,32 +439,70 @@ public struct AQLBinaryExpression: AQLExpression {
             return context.collection(remaining, kind: context.collectionKind(of: left))
         }
         if let leftInt = left as? Int, let rightInt = right as? Int {
-            return leftInt - rightInt
+            let (difference, overflow) = leftInt.subtractingReportingOverflow(rightInt)
+            return overflow ? try AQLNumbers.overflowed(.subtraction, leftInt, rightInt) : difference
         }
 
         if let leftDouble = Self.asDouble(left), let rightDouble = Self.asDouble(right) {
             return leftDouble - rightDouble
         }
 
-        throw AQLExecutionError.typeError(
+        let typeError = AQLExecutionError.typeError(
             "Cannot subtract \(type(of: left)) and \(type(of: right))")
+        if let difference = try AQLNumbers.exactly(.subtraction, left, right, zeroDivisor: typeError) {
+            return difference
+        }
+        throw typeError
     }
 
+    /// The value of `left * right`.
+    ///
+    /// Two `Int` values give an `Int`, or the exact product if it is beyond the range of `Int`;
+    /// an `Int` and a `Double` give a `Double`; an arbitrary precision operand gives the
+    /// product that ``AQLNumbers`` describes.
+    ///
+    /// - Parameters:
+    ///   - left: The left operand.
+    ///   - right: The right operand.
+    /// - Returns: The product.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if either operand is not a number, or
+    ///   ``AQLExecutionError/invalidOperation(_:)`` if an `EBigDecimal` cannot hold the exact
+    ///   product of integers and decimal numbers.
     private func evaluateMultiply(_ left: any EcoreValue, _ right: any EcoreValue) throws -> (
         any EcoreValue
     ) {
         if let leftInt = left as? Int, let rightInt = right as? Int {
-            return leftInt * rightInt
+            let (product, overflow) = leftInt.multipliedReportingOverflow(by: rightInt)
+            return overflow ? try AQLNumbers.overflowed(.multiplication, leftInt, rightInt) : product
         }
 
         if let leftDouble = Self.asDouble(left), let rightDouble = Self.asDouble(right) {
             return leftDouble * rightDouble
         }
 
-        throw AQLExecutionError.typeError(
+        let typeError = AQLExecutionError.typeError(
             "Cannot multiply \(type(of: left)) and \(type(of: right))")
+        if let product = try AQLNumbers.exactly(.multiplication, left, right, zeroDivisor: typeError) {
+            return product
+        }
+        throw typeError
     }
 
+    /// The value of `left / right`.
+    ///
+    /// Two `Int` values give their `Int` quotient, truncated towards zero, or the exact
+    /// quotient if it is beyond the range of `Int`; an `Int` and a `Double` give a `Double`;
+    /// an arbitrary precision operand gives the quotient that ``AQLNumbers`` describes, of
+    /// two integers truncated towards zero.
+    ///
+    /// - Parameters:
+    ///   - left: The dividend.
+    ///   - right: The divisor.
+    /// - Returns: The quotient.
+    /// - Throws: ``AQLExecutionError/invalidOperation(_:)`` if the divisor is zero, including
+    ///   a negative zero, or if an `EBigDecimal` cannot hold the exact quotient of integers and
+    ///   decimal numbers, as of one by three, or ``AQLExecutionError/typeError(_:)`` if either
+    ///   operand is not a number.
     private func evaluateDivide(_ left: any EcoreValue, _ right: any EcoreValue) throws -> (
         any EcoreValue
     ) {
@@ -448,7 +510,8 @@ public struct AQLBinaryExpression: AQLExpression {
             guard rightInt != 0 else {
                 throw AQLExecutionError.invalidOperation("Division by zero")
             }
-            return leftInt / rightInt
+            let (quotient, overflow) = leftInt.dividedReportingOverflow(by: rightInt)
+            return overflow ? try AQLNumbers.overflowed(.division, leftInt, rightInt) : quotient
         }
 
         if let leftDouble = Self.asDouble(left), let rightDouble = Self.asDouble(right) {
@@ -458,9 +521,25 @@ public struct AQLBinaryExpression: AQLExpression {
             return leftDouble / rightDouble
         }
 
+        if let quotient = try AQLNumbers.exactly(
+            .division, left, right, zeroDivisor: AQLExecutionError.invalidOperation("Division by zero"))
+        {
+            return quotient
+        }
         throw AQLExecutionError.typeError("Cannot divide \(type(of: left)) and \(type(of: right))")
     }
 
+    /// The value of `left mod right`.
+    ///
+    /// Two `Int` values give the `Int` remainder, with the sign of the dividend; an arbitrary
+    /// precision integer operand gives the exact remainder.
+    ///
+    /// - Parameters:
+    ///   - left: The dividend.
+    ///   - right: The divisor.
+    /// - Returns: The remainder.
+    /// - Throws: ``AQLExecutionError/invalidOperation(_:)`` if the divisor is zero, or
+    ///   ``AQLExecutionError/typeError(_:)`` if either operand is not an integer.
     private func evaluateMod(_ left: any EcoreValue, _ right: any EcoreValue) throws -> (
         any EcoreValue
     ) {
@@ -468,13 +547,31 @@ public struct AQLBinaryExpression: AQLExpression {
             guard rightInt != 0 else {
                 throw AQLExecutionError.invalidOperation("Modulo by zero")
             }
-            return leftInt % rightInt
+            let (remainder, overflow) = leftInt.remainderReportingOverflow(dividingBy: rightInt)
+            return overflow ? try AQLNumbers.overflowed(.remainder, leftInt, rightInt) : remainder
         }
 
+        if let remainder = try AQLNumbers.exactly(
+            .remainder, left, right, zeroDivisor: AQLExecutionError.invalidOperation("Modulo by zero"))
+        {
+            return remainder
+        }
         throw AQLExecutionError.typeError(
             "Cannot perform modulo on \(type(of: left)) and \(type(of: right))")
     }
 
+    /// The value of `left div right`.
+    ///
+    /// Two integers that ``AQLValues/integer(_:)`` converts give their `Int` quotient,
+    /// truncated towards zero, or the exact quotient if it is beyond the range of `Int`; an
+    /// arbitrary precision integer operand gives the exact quotient, truncated towards zero.
+    ///
+    /// - Parameters:
+    ///   - left: The dividend.
+    ///   - right: The divisor.
+    /// - Returns: The quotient.
+    /// - Throws: ``AQLExecutionError/invalidOperation(_:)`` if the divisor is zero, or
+    ///   ``AQLExecutionError/typeError(_:)`` if either operand is not an integer.
     private func evaluateDiv(_ left: any EcoreValue, _ right: any EcoreValue) throws -> (
         any EcoreValue
     ) {
@@ -482,15 +579,33 @@ public struct AQLBinaryExpression: AQLExpression {
             guard rightInt != 0 else {
                 throw AQLExecutionError.invalidOperation("Division by zero")
             }
-            return leftInt / rightInt
+            let (quotient, overflow) = leftInt.dividedReportingOverflow(by: rightInt)
+            return overflow ? try AQLNumbers.overflowed(.division, leftInt, rightInt) : quotient
         }
 
+        if let quotient = try AQLNumbers.integerQuotient(
+            left, right, zeroDivisor: AQLExecutionError.invalidOperation("Division by zero"))
+        {
+            return quotient
+        }
         throw AQLExecutionError.typeError(
             "Cannot perform integer division on \(type(of: left)) and \(type(of: right))")
     }
 
     // MARK: - Comparison Operations
 
+    /// Whether the left operand is less than the right one.
+    ///
+    /// Two `Int` values and two strings compare directly, and a `Double` compares with an
+    /// `Int` or another `Double` as `Double` values do. An arbitrary precision number compares
+    /// exactly with any other number, as ``AQLValues/compare(_:_:)`` orders them. A comparison
+    /// with a value that is not a number value (NaN) is `false`.
+    ///
+    /// - Parameters:
+    ///   - left: The left operand.
+    ///   - right: The right operand.
+    /// - Returns: The outcome of the comparison.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if the operands cannot be compared.
     private func evaluateLessThan(_ left: any EcoreValue, _ right: any EcoreValue) throws -> Bool {
         if let leftInt = left as? Int, let rightInt = right as? Int {
             return leftInt < rightInt
@@ -504,10 +619,26 @@ public struct AQLBinaryExpression: AQLExpression {
             return leftStr < rightStr
         }
 
+        if let outcome = AQLNumbers.satisfies(left, right, { order in order == .orderedAscending }) {
+            return outcome
+        }
+
         throw AQLExecutionError.typeError(
             "Cannot compare \(type(of: left)) and \(type(of: right))")
     }
 
+    /// Whether the left operand is greater than the right one.
+    ///
+    /// Two `Int` values and two strings compare directly, and a `Double` compares with an
+    /// `Int` or another `Double` as `Double` values do. An arbitrary precision number compares
+    /// exactly with any other number, as ``AQLValues/compare(_:_:)`` orders them. A comparison
+    /// with a value that is not a number value (NaN) is `false`.
+    ///
+    /// - Parameters:
+    ///   - left: The left operand.
+    ///   - right: The right operand.
+    /// - Returns: The outcome of the comparison.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if the operands cannot be compared.
     private func evaluateGreaterThan(_ left: any EcoreValue, _ right: any EcoreValue) throws -> Bool
     {
         if let leftInt = left as? Int, let rightInt = right as? Int {
@@ -522,10 +653,26 @@ public struct AQLBinaryExpression: AQLExpression {
             return leftStr > rightStr
         }
 
+        if let outcome = AQLNumbers.satisfies(left, right, { order in order == .orderedDescending }) {
+            return outcome
+        }
+
         throw AQLExecutionError.typeError(
             "Cannot compare \(type(of: left)) and \(type(of: right))")
     }
 
+    /// Whether the left operand is less than or equal to the right one.
+    ///
+    /// Two `Int` values and two strings compare directly, and a `Double` compares with an
+    /// `Int` or another `Double` as `Double` values do. An arbitrary precision number compares
+    /// exactly with any other number, as ``AQLValues/compare(_:_:)`` orders them. A comparison
+    /// with a value that is not a number value (NaN) is `false`.
+    ///
+    /// - Parameters:
+    ///   - left: The left operand.
+    ///   - right: The right operand.
+    /// - Returns: The outcome of the comparison.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if the operands cannot be compared.
     private func evaluateLessOrEqual(_ left: any EcoreValue, _ right: any EcoreValue) throws -> Bool
     {
         if let leftInt = left as? Int, let rightInt = right as? Int {
@@ -540,10 +687,26 @@ public struct AQLBinaryExpression: AQLExpression {
             return leftStr <= rightStr
         }
 
+        if let outcome = AQLNumbers.satisfies(left, right, { order in order != .orderedDescending }) {
+            return outcome
+        }
+
         throw AQLExecutionError.typeError(
             "Cannot compare \(type(of: left)) and \(type(of: right))")
     }
 
+    /// Whether the left operand is greater than or equal to the right one.
+    ///
+    /// Two `Int` values and two strings compare directly, and a `Double` compares with an
+    /// `Int` or another `Double` as `Double` values do. An arbitrary precision number compares
+    /// exactly with any other number, as ``AQLValues/compare(_:_:)`` orders them. A comparison
+    /// with a value that is not a number value (NaN) is `false`.
+    ///
+    /// - Parameters:
+    ///   - left: The left operand.
+    ///   - right: The right operand.
+    /// - Returns: The outcome of the comparison.
+    /// - Throws: ``AQLExecutionError/typeError(_:)`` if the operands cannot be compared.
     private func evaluateGreaterOrEqual(_ left: any EcoreValue, _ right: any EcoreValue) throws
         -> Bool
     {
@@ -557,6 +720,10 @@ public struct AQLBinaryExpression: AQLExpression {
 
         if let leftStr = left as? String, let rightStr = right as? String {
             return leftStr >= rightStr
+        }
+
+        if let outcome = AQLNumbers.satisfies(left, right, { order in order != .orderedAscending }) {
+            return outcome
         }
 
         throw AQLExecutionError.typeError(

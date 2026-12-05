@@ -28,6 +28,20 @@ false           -- Boolean
 null            -- Null value
 ```
 
+An integer literal is an `Int` and a real literal a `Double`; an integer literal beyond
+the range of `Int`, which has 32 bits on some platforms such as WebAssembly, is an invalid
+integer. Model attributes of the arbitrary precision types `EBigInteger` and `EBigDecimal`
+can hold numbers beyond these, and AQL treats them as the integers and reals they are:
+arithmetic with integers and decimal numbers is exact, and comparison, equality, sorting,
+type tests such as `oclIsKindOf(Integer)` and `toString()` use their exact values. An
+integer result is an `Int` within the range of `Int` and an `EBigInteger` beyond it, so
+that, where `Int` has 64 bits, `9223372036854775807 + 1` is `9223372036854775808`. Beside
+a `Double`, an `EBigInteger` computes as a `Double`, and an `EBigDecimal` as a decimal
+number unless the `Double` or the result is an infinity, not a number (NaN) or beyond the
+range of decimal numbers, which gives the `Double` that floating point arithmetic gives. A
+comparison with a NaN is false. An integer that serves as an index or a count must be
+within the range of `Int`.
+
 ### Variables
 
 Access variables defined in the context:
