@@ -12,15 +12,33 @@ import Foundation
 /// A type usable as an argument of `filter`, `oclIsKindOf`, `eAllContents(Type)` and similar.
 ///
 /// A descriptor names a classifier, optionally qualified by the name of its
-/// package (`ecore::EClass`). Matching is by classifier name: the package
-/// name is carried for documentation and for clients that need it but does not
-/// restrict matching.
+/// package (`ecore::EClass`). Descriptors resolved through ``AQLTypeBindings``
+/// match model classes by identity. Other descriptors match by simple name.
 public struct AQLTypeDescriptor: EcoreValue {
     /// The package name, if the type was written qualified (nil otherwise).
     public let packageName: String?
 
     /// The classifier name.
     public let typeName: String
+
+    /// The model classifier identity, or `nil` for built-in or unresolved types.
+    public let classifierID: EUUID?
+
+    /// Whether a checked lookup selected a built-in type.
+    private let isBuiltIn: Bool
+
+    /// Creates a descriptor for a resolved classifier or built-in type.
+    ///
+    /// - Parameters:
+    ///   - packageName: The package path used in the expression, if any.
+    ///   - typeName: The simple classifier name.
+    ///   - classifierID: The selected declaration, or nil for a built-in type.
+    init(packageName: String?, typeName: String, classifierID: EUUID?) {
+        self.packageName = packageName
+        self.typeName = typeName
+        self.classifierID = classifierID
+        self.isBuiltIn = classifierID == nil
+    }
 
     /// Creates a type descriptor.
     ///
@@ -30,12 +48,16 @@ public struct AQLTypeDescriptor: EcoreValue {
     public init(packageName: String? = nil, typeName: String) {
         self.packageName = packageName
         self.typeName = typeName
+        self.classifierID = nil
+        self.isBuiltIn = false
     }
 
     /// Creates a descriptor from a possibly qualified name such as `ecore::EClass`.
     ///
     /// - Parameter qualifiedName: The name, with `::` separating package segments.
     public init(qualifiedName: String) {
+        self.classifierID = nil
+        self.isBuiltIn = false
         let parts = qualifiedName.components(separatedBy: AQLSyntax.packageSeparator)
         self.typeName = parts.last ?? qualifiedName
         self.packageName = parts.count > 1
@@ -85,8 +107,14 @@ public struct AQLTypeDescriptor: EcoreValue {
     /// - Returns: `true` if the value's type is this type or a subtype.
     public func isKind(_ value: (any EcoreValue)?) -> Bool {
         guard let value else { return false }
+        if let classifierID {
+            guard let object = value as? any EObject else { return false }
+            return object.eClass.id == classifierID
+                || (object.eClass as? EClass)?.allSuperTypes.contains { $0.id == classifierID } == true
+        }
         if typeName == AQLBuiltInType.any { return true }
         if value is any EObject {
+            if isBuiltIn && value is DynamicEObject { return typeName == AQLEcoreMetaTypes.root }
             return Self.typeNames(of: value).all.contains(typeName)
         }
         return matchesPrimitive(value)
@@ -98,6 +126,8 @@ public struct AQLTypeDescriptor: EcoreValue {
     /// - Returns: `true` if the value's type is this type.
     public func isType(_ value: (any EcoreValue)?) -> Bool {
         guard let value else { return false }
+        if let classifierID { return (value as? any EObject)?.eClass.id == classifierID }
+        if isBuiltIn && value is DynamicEObject { return false }
         if value is any EObject { return Self.typeNames(of: value).own == typeName }
         return matchesPrimitive(value)
     }

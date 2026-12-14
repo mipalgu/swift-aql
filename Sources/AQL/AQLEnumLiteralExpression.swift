@@ -42,6 +42,8 @@ public struct AQLEnumLiteralExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
-        literal
+        guard let bindings = context.typeBindings else { return literal }
+        let owner = AQLTypeDescriptor(packageName: packageName, typeName: enumName)
+        return try bindings.reference(owner: owner.qualifiedName, member: literal)
     }
 }

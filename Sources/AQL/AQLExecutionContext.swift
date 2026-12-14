@@ -76,6 +76,13 @@ public final class AQLExecutionContext: Sendable {
     /// The registry starts with the standard library; use ``register(_:)`` to add services.
     public private(set) var services: AQLServiceRegistry
 
+    /// The packages used to check type names when evaluating expressions.
+    ///
+    /// With the default `nil`, type arguments match by simple classifier name.
+    /// Bind the model packages before evaluating a query to distinguish homonyms
+    /// and report unresolved or ambiguous type names.
+    public var typeBindings: AQLTypeBindings?
+
     /// The resources searched by services that need the whole model (`eContainer`, `allInstances`, ...).
     public private(set) var resources: [Resource] = []
 

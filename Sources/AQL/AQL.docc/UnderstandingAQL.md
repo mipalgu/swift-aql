@@ -318,6 +318,39 @@ self.attributes->select(a : Attribute | a.isRequired)
 self.attributes->select(a | a.isRequired and a.visibility = 'public')
 ```
 
+## Checking types in several packages
+
+Assign ``AQLTypeBindings`` to ``AQLExecutionContext/typeBindings`` to
+resolve type literals and type arguments against a known set of packages.
+Use the packages from which the model objects were constructed.
+
+```swift
+context.typeBindings = AQLTypeBindings(aliases: ["base": first, "ext": second])
+```
+
+The aliases replace the root names. If `ext::Leaf` extends `base::Node`,
+an instance of `ext::Leaf` satisfies `oclIsKindOf(base::Node)`. It fails
+`oclIsTypeOf(base::Node)`, which requires the exact class. Both operations
+distinguish another class named `ext::nested::Node` from `base::Node`.
+The same distinction applies when filtering a collection, querying a
+container or extent, casting with `oclAsType`, or supplying a classifier
+obtained with `eClass()`.
+
+```aql
+self.children->filter(base::Node)
+ext::nested::Node.allInstances()
+```
+
+A simple name must select a unique declaration. Unqualified primitive and
+collection names such as `String` and `Sequence` retain their built-in
+meanings. Qualify a model class with the same name, for example
+`base::String`. The qualifier `ecore` identifies native Ecore types.
+The evaluator raises ``AQLExecutionError/typeError(_:)`` for an unresolved
+or ambiguous type and for a cast of a non-null value to an incompatible type.
+
+With no bindings the evaluator uses simple classifier names and treats
+an `oclAsType` call as an identity operation.
+
 ## Null Safety
 
 AQL handles null values gracefully:

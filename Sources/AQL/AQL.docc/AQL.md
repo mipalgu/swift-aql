@@ -89,6 +89,7 @@ if let query = parsed.expression {
 ### Execution
 
 - ``AQLExecutionContext``
+- ``AQLTypeBindings``
 
 ### Options
 

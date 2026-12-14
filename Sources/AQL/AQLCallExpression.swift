@@ -323,10 +323,16 @@ struct AQLCallArguments {
             if let typedValues { return typedValues }
             var values: [(any EcoreValue)?] = []
             for expression in expressions {
+                let value: (any EcoreValue)?
                 if let type = try await Self.typeArgument(expression, in: context) {
-                    values.append(type)
+                    value = type
                 } else {
-                    values.append(try await expression.evaluate(in: context))
+                    value = try await expression.evaluate(in: context)
+                }
+                if let bindings = context.typeBindings {
+                    values.append(try bindings.checked(value))
+                } else {
+                    values.append(value)
                 }
             }
             typedValues = values

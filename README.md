@@ -55,6 +55,26 @@ Pass `.legacy` instead of `.standard` to evaluate as version 0.6 did, or set
 individual `AQLOptions` such as `sequenceUnion`, `nullAddition`, `textForm` and
 `strict`.
 
+### Checking package-qualified types
+
+When several packages declare the same class name, bind the packages used
+to load the model before evaluating the query.
+
+```swift
+context.typeBindings = AQLTypeBindings(packages: [base, extensionPackage])
+let query = AQLParser().parse("base::Node.allInstances()")
+if let expression = query.expression {
+    let nodes = try await expression.evaluate(in: context)
+}
+```
+
+This query includes subclasses of `base::Node` declared in any package.
+An unrelated `Node` in another package is excluded. Use the full path for
+a nested classifier, for example `outer::inner::Node`. Ambiguous and
+unknown type names raise a type error. Use `AQLTypeBindings(aliases:)`
+to distinguish root packages of the same name. With the default
+`context.typeBindings == nil`, matching uses simple names.
+
 ## Building
 
 ```bash

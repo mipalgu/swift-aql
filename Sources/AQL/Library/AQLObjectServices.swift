@@ -38,7 +38,10 @@ public struct AQLObjectServices: AQLServiceProvider {
                 try call.type(0).isType(call.receiver)
             },
             AQLService("oclAsType", arity: 1, acceptsTypeArguments: true) { call in
-                _ = try call.type(0)
+                let type = try call.type(0)
+                if call.context.typeBindings != nil, let value = call.receiver, !type.isKind(value) {
+                    throw AQLExecutionError.typeError("Value does not conform to '\(type.qualifiedName)'")
+                }
                 return call.receiver
             },
             AQLService("toString") { $0.context.options.textForm.text(of: $0.receiver) },
@@ -46,7 +49,8 @@ public struct AQLObjectServices: AQLServiceProvider {
             AQLService("differs", arity: 1) { !AQLValues.areEqual($0.receiver, $0.argument(0)) },
             AQLService("lineSeparator") { _ in "\n" },
             AQLService("allInstances", receiver: .type) { call in
-                guard let type = call.receiver as? AQLTypeDescriptor else { return nil }
+                guard let descriptor = call.receiver as? AQLTypeDescriptor else { return nil }
+                let type = try call.context.typeBindings?.checked(descriptor) as? AQLTypeDescriptor ?? descriptor
                 if call.context.dependencyRecorder.isRecording { call.context.recordExtent(of: type) }
                 var found: [any EcoreValue] = []
                 for resource in call.context.resources {
