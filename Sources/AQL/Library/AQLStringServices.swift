@@ -95,7 +95,8 @@ public struct AQLStringServices: AQLServiceProvider {
         let characters = Array(text)
         guard from >= 0 else { return -1 }
         if needle.isEmpty { return Swift.min(from, characters.count) + 1 }
-        let limit = Swift.min(characters.count, from + needle.count)
+        let (end, overflow) = from.addingReportingOverflow(needle.count)
+        let limit = overflow ? characters.count : Swift.min(characters.count, end)
         let head = String(characters[..<limit])
         guard let range = head.range(of: needle, options: .backwards) else { return -1 }
         return head.distance(from: head.startIndex, to: range.lowerBound) + 1
