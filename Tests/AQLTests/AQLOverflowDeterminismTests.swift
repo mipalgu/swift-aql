@@ -185,17 +185,41 @@ struct AQLOverflowDeterminismTests {
     func numberServicesBoundaries() async throws {
         let minVal = Self.runtimeInt(.min)
         let negOne = Self.runtimeInt(-1)
-        let insideMax = Self.runtimeDouble(Double(Int.max).nextDown)
-        let outsideMax = Self.runtimeDouble(Double(Int.max))
+        let zero = Self.runtimeInt(0)
+        // The largest real that is at most `Int.max`: `Double(Int.max)` where that conversion
+        // is exact, otherwise the real below the power of two it rounds up to.
+        let maxAsReal = Self.runtimeDouble(Double(Int.max))
+        let insideMax = Self.runtimeDouble(Int(exactly: maxAsReal) == nil ? maxAsReal.nextDown : maxAsReal)
+        // The smallest integral real above `Int.max`, the power of two `Int.max + 1`.
+        let outsideMax = Self.runtimeDouble(Double(sign: .plus, exponent: Int.bitWidth - 1, significand: 1))
         let exactMin = Self.runtimeDouble(Double(Int.min))
-        let outsideMin = Self.runtimeDouble(Double(Int.min).nextDown)
+        // The reals next to each end of the range of `Int`, which have a fraction where the
+        // spacing of reals there is below one.
+        let belowInsideMax = Self.runtimeDouble(insideMax.nextDown)
+        let aboveMax = Self.runtimeDouble(insideMax.nextUp)
+        let aboveMin = Self.runtimeDouble(exactMin.nextUp)
+        let belowMin = Self.runtimeDouble(exactMin.nextDown)
+        // The largest integral real below `Int.min`.
+        let outsideMin = Self.runtimeDouble(belowMin.rounded(.down))
+        let outsideMaxInteger = EBigInteger(Int.max) + 1
+        let outsideMinGap = try #require(Int(exactly: exactMin - outsideMin))
+        let outsideMinInteger = EBigInteger(Int.min) - EBigInteger(outsideMinGap)
+        #expect(Int(exactly: insideMax) != nil)
+        #expect(Int(exactly: outsideMax) == nil)
+        #expect(aboveMax.rounded(.up) == outsideMax)
+        #expect(Int(exactly: outsideMin) == nil)
         let vars: [String: (any EcoreValue)?] = [
             "mn": minVal,
             "negOne": negOne,
+            "zero": zero,
             "negZero": Self.runtimeDouble(-0.0),
             "insideMax": insideMax,
+            "belowInsideMax": belowInsideMax,
+            "aboveMax": aboveMax,
             "outsideMax": outsideMax,
             "exactMin": exactMin,
+            "aboveMin": aboveMin,
+            "belowMin": belowMin,
             "outsideMin": outsideMin,
             "huge": Self.runtimeDouble(1e30),
             "negHuge": Self.runtimeDouble(-1e30),
@@ -212,6 +236,41 @@ struct AQLOverflowDeterminismTests {
         #expect(type(of: modRes) == Int.self)
         #expect(modRes as? Int == 0)
 
+        for source in ["mn.div(zero)", "mn.mod(zero)", "mn div zero", "mn mod zero"] {
+            await #expect(throws: AQLExecutionError.self, "\(source)") {
+                _ = try await evaluate(source, variables: vars)
+            }
+        }
+
+        /// The exact integer that a real rounded to `rounded` is, if it is one of the reals here.
+        func expectedInteger(_ rounded: Double) -> (any EcoreValue)? {
+            if let value = Int(exactly: rounded) { return value }
+            if rounded == outsideMax { return outsideMaxInteger }
+            if rounded == outsideMin { return outsideMinInteger }
+            return nil
+        }
+
+        let nearBoundaries: [(name: String, real: Double)] = [
+            ("belowInsideMax", belowInsideMax), ("aboveMax", aboveMax), ("aboveMin", aboveMin), ("belowMin", belowMin),
+        ]
+        let roundingRules: [(service: String, rule: FloatingPointRoundingRule)] = [
+            ("floor", .down), ("ceil", .up), ("round", .toNearestOrAwayFromZero),
+        ]
+        for (service, rule) in roundingRules {
+            for (name, real) in nearBoundaries {
+                let source = "\(name).\(service)()"
+                let result = try #require(try await evaluate(source, variables: vars), "\(source)")
+                let expected = try #require(expectedInteger(real.rounded(rule)), "\(source) expected")
+                if let integer = expected as? Int {
+                    #expect(type(of: result) == Int.self, "\(source) type")
+                    #expect(result as? Int == integer, "\(source) value")
+                } else {
+                    #expect(type(of: result) == EBigInteger.self, "\(source) type")
+                    #expect(result as? EBigInteger == expected as? EBigInteger, "\(source) value")
+                }
+            }
+        }
+
         for service in ["floor", "ceil", "round"] {
             let negZeroRes = try #require(try await evaluate("negZero.\(service)()", variables: vars))
             #expect(type(of: negZeroRes) == Int.self)
@@ -219,11 +278,11 @@ struct AQLOverflowDeterminismTests {
 
             let inMax = try #require(try await evaluate("insideMax.\(service)()", variables: vars))
             #expect(type(of: inMax) == Int.self)
-            #expect(inMax as? Int == Int(insideMax))
+            #expect(inMax as? Int == Int(exactly: insideMax))
 
             let outMax = try #require(try await evaluate("outsideMax.\(service)()", variables: vars))
             #expect(type(of: outMax) == EBigInteger.self)
-            #expect(outMax as? EBigInteger == EBigInteger(Int.max) + 1)
+            #expect(outMax as? EBigInteger == outsideMaxInteger)
 
             let atMin = try #require(try await evaluate("exactMin.\(service)()", variables: vars))
             #expect(type(of: atMin) == Int.self)
@@ -231,7 +290,7 @@ struct AQLOverflowDeterminismTests {
 
             let outMin = try #require(try await evaluate("outsideMin.\(service)()", variables: vars))
             #expect(type(of: outMin) == EBigInteger.self)
-            #expect(outMin as? EBigInteger == EcoreNumber.bigInteger(parsing: "-9223372036854777856"))
+            #expect(outMin as? EBigInteger == outsideMinInteger)
 
             let pos = try #require(try await evaluate("huge.\(service)()", variables: vars))
             #expect(type(of: pos) == EBigInteger.self)
@@ -373,16 +432,22 @@ struct AQLOverflowDeterminismTests {
         #expect(try await evaluate("'abc'.last(mx)", variables: vars) as? String == "abc")
 
         // String-to-number conversions on out-of-range inputs
-        #expect(try await evaluate("'9223372036854775808'.toInteger()") == nil)
-        #expect(try await evaluate("'-9223372036854775809'.toInteger()") == nil)
+        #expect(try await evaluate("'\(Int.max)'.toInteger()") as? Int == Int.max)
+        #expect(try await evaluate("'\(Int.min)'.toInteger()") as? Int == Int.min)
+        #expect(try await evaluate("'\(EBigInteger(Int.max) + 1)'.toInteger()") == nil)
+        #expect(try await evaluate("'\(EBigInteger(Int.min) - 1)'.toInteger()") == nil)
         let hugeReal = try #require(try await evaluate("'1e500'.toReal()") as? Double)
         #expect(hugeReal.isInfinite)
     }
 
     @Test("Tokeniser reports out-of-range integer literals without trapping")
     func tokeniserOutOfRangeInteger() {
-        let result = AQLTokeniser.tokenise("9223372036854775808")
+        let beyondMax = "\(EBigInteger(Int.max) + 1)"
+        let result = AQLTokeniser.tokenise(beyondMax)
         #expect(!result.diagnostics.isEmpty)
-        #expect(result.tokens.first?.kind == .invalid("9223372036854775808"))
+        #expect(result.tokens.first?.kind == .invalid(beyondMax))
+        let atMax = AQLTokeniser.tokenise("\(Int.max)")
+        #expect(atMax.diagnostics.isEmpty)
+        #expect(atMax.tokens.first?.kind == .integerLiteral(Int.max))
     }
 }
