@@ -31,6 +31,9 @@ public enum AQLDiagnosticCode {
     /// Tokens remain after a complete expression.
     public static let trailingTokens = "aql.trailingTokens"
 
+    /// Expressions are nested more deeply than ``AQLParser/maximumNestingDepth`` allows.
+    public static let nestingTooDeep = "aql.nestingTooDeep"
+
     /// A dot call on a collection reached an element without the service, which the
     /// collection itself has.
     ///

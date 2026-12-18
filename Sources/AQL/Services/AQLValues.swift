@@ -83,13 +83,26 @@ public enum AQLValues {
     /// - Parameter elements: The elements.
     /// - Returns: The distinct elements in their original order.
     public static func distinct(_ elements: [any EcoreValue]) -> [any EcoreValue] {
+        var meter = AQLWorkMeter.unlimited
+        return distinct(elements, meter: &meter)
+    }
+
+    /// Removes duplicates (by ``areEqual(_:_:)``), keeping the first occurrence, counting the
+    /// comparisons made.
+    ///
+    /// - Parameters:
+    ///   - elements: The elements.
+    ///   - meter: The meter that counts the comparisons; once it is exhausted, elements
+    ///     compare unequal.
+    /// - Returns: The distinct elements in their original order.
+    static func distinct(_ elements: [any EcoreValue], meter: inout AQLWorkMeter) -> [any EcoreValue] {
         var result: [any EcoreValue] = []
         var buckets: [AnyHashable: [Int]] = [:]
         var unkeyed: [Int] = []
         for element in elements {
             let key = hashKey(element)
             let candidates = key.map { buckets[$0] ?? [] } ?? unkeyed
-            if candidates.contains(where: { areEqual(result[$0], element) }) { continue }
+            if candidates.contains(where: { areEqual(result[$0], element, meter: &meter) }) { continue }
             if let key {
                 buckets[key, default: []].append(result.count)
             } else {
@@ -131,6 +144,22 @@ public enum AQLValues {
     ///   - rhs: The right value.
     /// - Returns: `true` if the values are equal.
     public static func areEqual(_ lhs: (any EcoreValue)?, _ rhs: (any EcoreValue)?) -> Bool {
+        var meter = AQLWorkMeter.unlimited
+        return areEqual(lhs, rhs, meter: &meter)
+    }
+
+    /// Compares two values the way AQL's `=` does, counting the comparisons made.
+    ///
+    /// Every pair of values compared, including the elements of collections, counts one step.
+    ///
+    /// - Parameters:
+    ///   - lhs: The left value.
+    ///   - rhs: The right value.
+    ///   - meter: The meter that counts the comparisons; once it is exhausted, the values
+    ///     compare unequal.
+    /// - Returns: `true` if the values are equal and the meter was not exhausted.
+    static func areEqual(_ lhs: (any EcoreValue)?, _ rhs: (any EcoreValue)?, meter: inout AQLWorkMeter) -> Bool {
+        guard meter.step() else { return false }
         guard let lhs, let rhs else { return lhs == nil && rhs == nil }
         let leftObject = lhs as? any EObject
         let rightObject = rhs as? any EObject
@@ -139,7 +168,7 @@ public enum AQLValues {
             return leftObject.id == rightObject.id
         }
         if let left = elements(of: lhs), let right = elements(of: rhs) {
-            return left.count == right.count && zip(left, right).allSatisfy { areEqual($0, $1) }
+            return left.count == right.count && zip(left, right).allSatisfy { areEqual($0, $1, meter: &meter) }
         }
         if let left = integer(lhs), let right = integer(rhs) { return left == right }
         if let left = numericValue(lhs), let right = numericValue(rhs) { return left == right }

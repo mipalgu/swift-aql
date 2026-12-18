@@ -26,6 +26,8 @@ whilst providing a type-safe Swift API for integration with the ECore metamodell
 - **Conditionals**: If-then-else expressions
 - **Incremental queries**: Values kept up to date as the models change, re-evaluating only
   the expressions that a change affects; see <doc:IncrementalQueries>
+- **Untrusted expressions**: Limits on the work of evaluations and on the nesting of parsed
+  text; see <doc:EvaluationLimits>
 
 ### Quick Example
 
@@ -85,11 +87,13 @@ if let query = parsed.expression {
 - <doc:GettingStarted>
 - <doc:UnderstandingAQL>
 - <doc:IncrementalQueries>
+- <doc:EvaluationLimits>
 
 ### Execution
 
 - ``AQLExecutionContext``
 - ``AQLTypeBindings``
+- ``AQLEvaluationLimits``
 
 ### Options
 
@@ -138,6 +142,7 @@ if let query = parsed.expression {
 - ``AQLServiceCall``
 - ``AQLServiceProvider``
 - ``AQLStandardLibrary``
+- ``AQLServiceTraits``
 - ``AQLCollectionServices``
 - ``AQLStringServices``
 - ``AQLBooleanServices``

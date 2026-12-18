@@ -257,6 +257,12 @@ public struct AQLService: Sendable {
     /// ``AQLExecutionContext/invalidateContainmentIndex()`` before doing so.
     public let modifiesModels: Bool
 
+    /// What the service can do beyond computing a value from the values it is given.
+    ///
+    /// A service created without traits is ``AQLServiceTraits/unclassified``, which a caller
+    /// that restricts untrusted expressions treats as not allowed.
+    public let traits: AQLServiceTraits
+
     /// The implementation.
     public let implementation: AQLServiceImplementation
 
@@ -284,7 +290,7 @@ public struct AQLService: Sendable {
     ) {
         self.init(
             name, receiver: receiver, arity: arity, acceptsTypeArguments: acceptsTypeArguments,
-            modifiesModels: false, implementation: implementation)
+            modifiesModels: false, traits: .unclassified, implementation: implementation)
     }
 
     /// Creates a service that declares whether it changes the models.
@@ -304,11 +310,37 @@ public struct AQLService: Sendable {
         modifiesModels: Bool,
         implementation: @escaping AQLServiceImplementation
     ) {
+        self.init(
+            name, receiver: receiver, arity: arity, acceptsTypeArguments: acceptsTypeArguments,
+            modifiesModels: modifiesModels, traits: .unclassified, implementation: implementation)
+    }
+
+    /// Creates a service that states its traits.
+    ///
+    /// - Parameters:
+    ///   - name: The service name.
+    ///   - receiver: The receivers accepted (default: any receiver).
+    ///   - arity: The accepted argument counts (default: none).
+    ///   - acceptsTypeArguments: Whether bare identifier arguments denote types.
+    ///   - modifiesModels: Whether calling the service may change the models (default: no).
+    ///   - traits: What the service can do beyond computing a value from the values it is
+    ///     given (see <doc:EvaluationLimits>).
+    ///   - implementation: The implementation.
+    public init(
+        _ name: String,
+        receiver: AQLReceiver = .any,
+        arity: ClosedRange<Int> = 0...0,
+        acceptsTypeArguments: Bool = false,
+        modifiesModels: Bool = false,
+        traits: AQLServiceTraits,
+        implementation: @escaping AQLServiceImplementation
+    ) {
         self.name = name
         self.receiver = receiver
         self.arity = arity
         self.acceptsTypeArguments = acceptsTypeArguments
         self.modifiesModels = modifiesModels
+        self.traits = traits
         self.implementation = implementation
     }
 
@@ -330,7 +362,7 @@ public struct AQLService: Sendable {
     ) {
         self.init(
             name, receiver: receiver, arity: arity...arity,
-            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: false,
+            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: false, traits: .unclassified,
             implementation: implementation)
     }
 
@@ -354,7 +386,33 @@ public struct AQLService: Sendable {
     ) {
         self.init(
             name, receiver: receiver, arity: arity...arity,
-            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: modifiesModels,
+            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: modifiesModels, traits: .unclassified,
+            implementation: implementation)
+    }
+
+    /// Creates a service taking exactly the given number of arguments that states its traits.
+    ///
+    /// - Parameters:
+    ///   - name: The service name.
+    ///   - receiver: The receivers accepted.
+    ///   - arity: The exact argument count.
+    ///   - acceptsTypeArguments: Whether bare identifier arguments denote types.
+    ///   - modifiesModels: Whether calling the service may change the models (default: no).
+    ///   - traits: What the service can do beyond computing a value from the values it is
+    ///     given (see <doc:EvaluationLimits>).
+    ///   - implementation: The implementation.
+    public init(
+        _ name: String,
+        receiver: AQLReceiver = .any,
+        arity: Int,
+        acceptsTypeArguments: Bool = false,
+        modifiesModels: Bool = false,
+        traits: AQLServiceTraits,
+        implementation: @escaping AQLServiceImplementation
+    ) {
+        self.init(
+            name, receiver: receiver, arity: arity...arity,
+            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: modifiesModels, traits: traits,
             implementation: implementation)
     }
 
@@ -365,26 +423,41 @@ public struct AQLService: Sendable {
     public func aliased(as alias: String) -> AQLService {
         AQLService(
             alias, receiver: receiver, arity: arity,
-            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: modifiesModels,
+            acceptsTypeArguments: acceptsTypeArguments, modifiesModels: modifiesModels, traits: traits,
             implementation: implementation)
     }
 
     /// Calls the service.
     ///
     /// Unlike calling ``implementation`` directly, this drops the cached containment index of
-    /// the call's context afterwards if the service ``modifiesModels``.
+    /// the call's context afterwards if the service ``modifiesModels``, and charges the size
+    /// of the result to the work of the context if the context has
+    /// ``AQLExecutionContext/limits``.
     ///
     /// - Parameter call: The call, with its evaluated receiver and arguments.
     /// - Returns: The result of the service.
-    /// - Throws: Any error the implementation throws.
+    /// - Throws: Any error the implementation throws, or
+    ///   ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the result exceeds the work
+    ///   that remains.
     @MainActor
     public func invoke(_ call: AQLServiceCall) async throws -> (any EcoreValue)? {
         if isClientRegistered, call.context.dependencyRecorder.isRecording {
             call.context.dependencyRecorder.recordUnbounded()
         }
-        guard modifiesModels else { return try await implementation(call) }
-        defer { call.context.invalidateContainmentIndex() }
-        return try await implementation(call)
+        guard call.context.limits != nil else {
+            guard modifiesModels else { return try await implementation(call) }
+            defer { call.context.invalidateContainmentIndex() }
+            return try await implementation(call)
+        }
+        let result: (any EcoreValue)?
+        if modifiesModels {
+            defer { call.context.invalidateContainmentIndex() }
+            result = try await implementation(call)
+        } else {
+            result = try await implementation(call)
+        }
+        try call.context.chargeSize(of: result)
+        return result
     }
 }
 

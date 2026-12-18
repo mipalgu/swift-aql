@@ -30,25 +30,31 @@ public struct AQLObjectServices: AQLServiceProvider {
     /// The services offered.
     public var services: [AQLService] {
         var list: [AQLService] = [
-            AQLService("oclIsUndefined") { $0.receiver == nil },
-            AQLService("oclIsKindOf", arity: 1, acceptsTypeArguments: true) { call in
+            AQLService("oclIsUndefined", traits: []) { $0.receiver == nil },
+            AQLService("oclIsKindOf", arity: 1, acceptsTypeArguments: true, traits: .reflects) { call in
                 try call.type(0).isKind(call.receiver)
             },
-            AQLService("oclIsTypeOf", arity: 1, acceptsTypeArguments: true) { call in
+            AQLService("oclIsTypeOf", arity: 1, acceptsTypeArguments: true, traits: .reflects) { call in
                 try call.type(0).isType(call.receiver)
             },
-            AQLService("oclAsType", arity: 1, acceptsTypeArguments: true) { call in
+            AQLService("oclAsType", arity: 1, acceptsTypeArguments: true, traits: .reflects) { call in
                 let type = try call.type(0)
                 if call.context.typeBindings != nil, let value = call.receiver, !type.isKind(value) {
                     throw AQLExecutionError.typeError("Value does not conform to '\(type.qualifiedName)'")
                 }
                 return call.receiver
             },
-            AQLService("toString") { $0.context.options.textForm.text(of: $0.receiver) },
-            AQLService("equals", arity: 1) { AQLValues.areEqual($0.receiver, $0.argument(0)) },
-            AQLService("differs", arity: 1) { !AQLValues.areEqual($0.receiver, $0.argument(0)) },
-            AQLService("lineSeparator") { _ in "\n" },
-            AQLService("allInstances", receiver: .type) { call in
+            AQLService("toString", traits: [.enlargesResult, .reflects]) { call in
+                let form = call.context.options.textForm
+                if let limit = call.context.sizeLimit {
+                    try call.context.ensureWork(AQLValueSize.textSize(of: call.receiver, in: form, limit: limit))
+                }
+                return form.text(of: call.receiver)
+            },
+            AQLService("equals", arity: 1, traits: []) { try $0.context.areEqual($0.receiver, $0.argument(0)) },
+            AQLService("differs", arity: 1, traits: []) { try !$0.context.areEqual($0.receiver, $0.argument(0)) },
+            AQLService("lineSeparator", traits: []) { _ in "\n" },
+            AQLService("allInstances", receiver: .type, traits: .reflects) { call in
                 guard let descriptor = call.receiver as? AQLTypeDescriptor else { return nil }
                 let type = try call.context.typeBindings?.checked(descriptor) as? AQLTypeDescriptor ?? descriptor
                 if call.context.dependencyRecorder.isRecording { call.context.recordExtent(of: type) }
@@ -67,10 +73,10 @@ public struct AQLObjectServices: AQLServiceProvider {
         let typed: (String, @escaping @MainActor @Sendable (AQLServiceCall, any EObject, AQLTypeDescriptor?) async throws -> (any EcoreValue)?)
             -> [AQLService] = { name, body in
             [
-                AQLService(name, receiver: .object) { call in
+                AQLService(name, receiver: .object, traits: .reflects) { call in
                     try await body(call, call.receiver as! any EObject, nil)
                 },
-                AQLService(name, receiver: .object, arity: 1, acceptsTypeArguments: true) { call in
+                AQLService(name, receiver: .object, arity: 1, acceptsTypeArguments: true, traits: .reflects) { call in
                     try await body(call, call.receiver as! any EObject, try call.type(0))
                 },
             ]
@@ -84,10 +90,10 @@ public struct AQLObjectServices: AQLServiceProvider {
             }
         }
         var list: [AQLService] = [
-            AQLService("eClass", receiver: .object) { call in
+            AQLService("eClass", receiver: .object, traits: .reflects) { call in
                 Self.classValue(of: call.receiver as! any EObject)
             },
-            AQLService("eGet", receiver: .object, arity: 1) { call in
+            AQLService("eGet", receiver: .object, arity: 1, traits: .reflects) { call in
                 let object = call.receiver as! any EObject
                 let name = try call.string(0)
                 if call.context.dependencyRecorder.isRecording {
@@ -96,6 +102,7 @@ public struct AQLObjectServices: AQLServiceProvider {
                 do {
                     return try await call.context.navigate(from: object, property: name)
                 } catch {
+                    try call.context.rethrowIfLimitExceeded(error)
                     if let dynamic = object as? DynamicEObject {
                         let readsDefaults = await call.context.executionEngine.unsetFeatureReads == .defaults
                         return readsDefaults ? dynamic.eGetWithDefault(name) : dynamic.eGet(name)
@@ -220,15 +227,35 @@ public struct AQLObjectServices: AQLServiceProvider {
                 }
             }
             if unresolved,
-                let viaEngine = try? await context.navigate(from: object, property: reference.name)
+                let viaEngine = try await navigation(of: object, property: reference.name, in: context)
             {
-                for item in AQLValues.coerceToCollection(viaEngine)
-                where !result.contains(where: { AQLValues.areEqual($0, item) }) {
+                for item in AQLValues.coerceToCollection(viaEngine) where try !context.contains(result, item) {
                     result.append(item)
                 }
             }
         }
         return result
+    }
+
+    /// The value of a feature of an object, or `nil` if the navigation fails.
+    ///
+    /// - Parameters:
+    ///   - object: The object.
+    ///   - property: The name of the feature.
+    ///   - context: The context to navigate in.
+    /// - Returns: The value, or `nil` if the navigation fails.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the navigation
+    ///   exceeds the limits of the context.
+    @MainActor
+    private static func navigation(of object: any EObject, property: String, in context: AQLExecutionContext)
+        async throws -> (any EcoreValue)?
+    {
+        do {
+            return try await context.navigate(from: object, property: property)
+        } catch {
+            try context.rethrowIfLimitExceeded(error)
+            return nil
+        }
     }
 
     /// All transitively contained objects in depth-first pre-order.

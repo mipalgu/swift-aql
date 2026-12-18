@@ -77,7 +77,7 @@ public struct AQLCollectionExpression: AQLExpression {
     // MARK: - Types
 
     /// Collection operation type.
-    public enum Operation: String, Sendable {
+    public enum Operation: String, Sendable, CaseIterable {
         // Filtering
         case select
         case reject
@@ -161,6 +161,7 @@ public struct AQLCollectionExpression: AQLExpression {
     /// without an iterator, ``body`` is passed as an ordinary argument.
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         let sourceValue = try await source.evaluate(in: context)
 
         guard sourceValue != nil else {

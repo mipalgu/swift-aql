@@ -44,7 +44,7 @@ public struct AQLUnaryExpression: AQLExpression {
     // MARK: - Types
 
     /// Unary operator type.
-    public enum Operator: String, Sendable {
+    public enum Operator: String, Sendable, CaseIterable {
         /// Logical negation operator (not).
         case not = "not"
 
@@ -78,13 +78,16 @@ public struct AQLUnaryExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         let value = try await operand.evaluate(in: context)
 
         switch op {
         case .not:
             return try evaluateNot(value)
         case .negate:
-            return try evaluateNegate(value)
+            let negation = try evaluateNegate(value)
+            try context.chargeSize(of: negation)
+            return negation
         }
     }
 

@@ -76,6 +76,7 @@ public struct AQLConditionalExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         // Evaluate condition
         let conditionResult = try await condition.evaluate(in: context)
 

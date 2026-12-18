@@ -17,6 +17,7 @@ A pure Swift implementation of the Acceleo Query Language (AQL).
 - **Incremental queries**: re-evaluated only when a model change affects what they read
 - **Multi-level models**: deep constraints and services through the `AQLMultiLevel` library
 - **OCL translation**: OCL constraints translated into AQL by `OCLToAQLTranslator`
+- **Untrusted expressions**: optional limits on the work of evaluations (`AQLEvaluationLimits`) and on the nesting of parsed text
 - **Performance**: Optimized for fast model navigation and querying
 
 ## Requirements

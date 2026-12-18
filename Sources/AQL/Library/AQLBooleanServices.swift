@@ -20,12 +20,12 @@ public struct AQLBooleanServices: AQLServiceProvider {
             ("implies", { !$0 || $1 }),
         ]
         return [
-            AQLService("not", receiver: .boolean) { call in
+            AQLService("not", receiver: .boolean, traits: []) { call in
                 !(call.receiver as? Bool ?? false)
             }
         ]
             + binary.map { name, operation in
-                AQLService(name, receiver: .boolean, arity: 1) { call in
+                AQLService(name, receiver: .boolean, arity: 1, traits: []) { call in
                     guard let left = call.receiver as? Bool, let right = call.argument(0) as? Bool else {
                         return nil
                     }

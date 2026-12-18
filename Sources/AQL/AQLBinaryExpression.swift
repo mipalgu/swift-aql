@@ -94,7 +94,7 @@ public struct AQLBinaryExpression: AQLExpression {
     // MARK: - Types
 
     /// Binary operator type.
-    public enum Operator: String, Sendable {
+    public enum Operator: String, Sendable, CaseIterable {
         // Arithmetic
         case add = "+"
         case subtract = "-"
@@ -149,6 +149,7 @@ public struct AQLBinaryExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         // Short-circuit evaluation for logical operators
         switch op {
         case .and:
@@ -180,17 +181,21 @@ public struct AQLBinaryExpression: AQLExpression {
             case .xor:
                 return evaluateXor(leftValue, rightValue)
             case .equals:
-                return evaluateEquals(leftValue, rightValue)
+                return try evaluateEquals(leftValue, rightValue, in: context)
             case .notEquals:
-                return !evaluateEquals(leftValue, rightValue)
+                return try !evaluateEquals(leftValue, rightValue, in: context)
             case .add:
-                return try Self.addition(leftValue, rightValue, in: context)
+                let sum = try Self.addition(leftValue, rightValue, in: context)
+                try context.chargeSize(of: sum)
+                return sum
             default:
                 // Arithmetic and comparison require non-null operands
                 guard let leftValue = leftValue, let rightValue = rightValue else {
                     return nil
                 }
-                return try evaluateNonNull(leftValue, rightValue, in: context)
+                let result = try evaluateNonNull(leftValue, rightValue, in: context)
+                try context.chargeSize(of: result)
+                return result
             }
         }
     }
@@ -298,7 +303,10 @@ public struct AQLBinaryExpression: AQLExpression {
     // MARK: - Equality
 
     /// Evaluates equality comparison.
-    private func evaluateEquals(_ left: (any EcoreValue)?, _ right: (any EcoreValue)?) -> Bool {
+    @MainActor
+    private func evaluateEquals(
+        _ left: (any EcoreValue)?, _ right: (any EcoreValue)?, in context: AQLExecutionContext
+    ) throws -> Bool {
         // Null handling
         if left == nil && right == nil {
             return true
@@ -307,7 +315,7 @@ public struct AQLBinaryExpression: AQLExpression {
             return false
         }
 
-        return AQLValues.areEqual(left, right)
+        return try context.areEqual(left, right)
     }
 
     // MARK: - Non-Null Operations
@@ -393,10 +401,16 @@ public struct AQLBinaryExpression: AQLExpression {
     ) throws -> any EcoreValue {
         if left is String || right is String {
             let form = context.options.textForm
+            if let limit = context.sizeLimit {
+                let leftSize = AQLValueSize.textSize(of: left, in: form, limit: limit)
+                try context.ensureWork(leftSize)
+                try context.ensureWork(leftSize + AQLValueSize.textSize(of: right, in: form, limit: limit))
+            }
             return form.text(of: left) + form.text(of: right)
         }
         if let leftItems = AQLValues.elements(of: left), let rightItems = AQLValues.elements(of: right) {
-            return context.collection(leftItems + rightItems, kind: context.collectionKind(of: left))
+            try context.ensureWork(leftItems.count + rightItems.count)
+            return try context.collection(leftItems + rightItems, kind: context.collectionKind(of: left))
         }
 
         // Numeric addition
@@ -435,8 +449,8 @@ public struct AQLBinaryExpression: AQLExpression {
         _ left: any EcoreValue, _ right: any EcoreValue, in context: AQLExecutionContext
     ) throws -> any EcoreValue {
         if let leftItems = AQLValues.elements(of: left), let rightItems = AQLValues.elements(of: right) {
-            let remaining = leftItems.filter { item in !rightItems.contains { AQLValues.areEqual($0, item) } }
-            return context.collection(remaining, kind: context.collectionKind(of: left))
+            let remaining = try leftItems.filter { item in try !context.contains(rightItems, item) }
+            return try context.collection(remaining, kind: context.collectionKind(of: left))
         }
         if let leftInt = left as? Int, let rightInt = right as? Int {
             let (difference, overflow) = leftInt.subtractingReportingOverflow(rightInt)

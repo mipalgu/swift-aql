@@ -119,6 +119,7 @@ public struct AQLLambdaExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
-        AQLLambda(iterators: iterators, body: body)
+        try context.chargeNode()
+        return AQLLambda(iterators: iterators, body: body)
     }
 }

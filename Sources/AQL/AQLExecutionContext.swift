@@ -140,6 +140,33 @@ public final class AQLExecutionContext: Sendable {
     /// ``recordingDependencies(_:)`` and the incremental evaluators of this package do.
     var dependencyRecorder = ModelDependencyRecorder()
 
+    /// The limits on the work of the evaluations in this context, or `nil` (the default)
+    /// for none.
+    ///
+    /// Setting limits lets evaluations continue until ``workUsed`` reaches the new limit,
+    /// even if comparisons had used up the work that the old limits allowed.
+    public var limits: AQLEvaluationLimits? {
+        didSet { comparisonsExhaustedWork = false }
+    }
+
+    /// The work that evaluations in this context have done since the context was created or
+    /// ``resetWorkUsed()`` was last called.
+    ///
+    /// The work used never exceeds ``AQLEvaluationLimits/maximumWork`` when that is positive,
+    /// and stays zero when it is not.
+    public private(set) var workUsed = 0
+
+    /// Whether comparisons have used up all the work that remained, so that every later
+    /// charge fails until ``resetWorkUsed()`` is called or ``limits`` are set.
+    private var comparisonsExhaustedWork = false
+
+    /// The size of the largest value charged to ``workUsed``, including one whose charge
+    /// exceeded the limit.
+    ///
+    /// The size of a string is exact; that of a collection is measured only up to just above
+    /// the work that remained.
+    private(set) var largestCharge = 0
+
     // MARK: - Initialisation
 
     /// Creates a new AQL execution context with the given options.
@@ -156,6 +183,23 @@ public final class AQLExecutionContext: Sendable {
         self.executionEngine = executionEngine
         self.options = options
         self.services = Self.registry(of: serviceProviders)
+    }
+
+    /// Creates a new AQL execution context with the given options and limits.
+    ///
+    /// - Parameters:
+    ///   - executionEngine: The ECore execution engine to delegate to.
+    ///   - options: The options to evaluate expressions with, such as ``AQLOptions/standard``.
+    ///   - limits: The limits on the work of evaluations, or `nil` for none.
+    ///   - serviceProviders: Providers to register immediately (earlier entries have lower precedence).
+    public convenience init(
+        executionEngine: ECoreExecutionEngine,
+        options: AQLOptions,
+        limits: AQLEvaluationLimits?,
+        serviceProviders: [any AQLServiceProvider] = []
+    ) {
+        self.init(executionEngine: executionEngine, options: options, serviceProviders: serviceProviders)
+        self.limits = limits
     }
 
     /// Creates a new AQL execution context that behaves as in version 0.6.
@@ -201,6 +245,26 @@ public final class AQLExecutionContext: Sendable {
             options: options, serviceProviders: serviceProviders)
     }
 
+    /// Creates a new AQL execution context with an execution engine of its own, the given
+    /// options and the given limits.
+    ///
+    /// The engine is created as ``init(options:unsetFeatureReads:serviceProviders:)`` creates it.
+    ///
+    /// - Parameters:
+    ///   - options: The options to evaluate expressions with, such as ``AQLOptions/standard``.
+    ///   - limits: The limits on the work of evaluations, or `nil` for none.
+    ///   - unsetFeatureReads: How navigation reads features that have not been set.
+    ///   - serviceProviders: Providers to register immediately (earlier entries have lower precedence).
+    public convenience init(
+        options: AQLOptions,
+        limits: AQLEvaluationLimits?,
+        unsetFeatureReads: UnsetFeatureReads = .defaults,
+        serviceProviders: [any AQLServiceProvider] = []
+    ) {
+        self.init(options: options, unsetFeatureReads: unsetFeatureReads, serviceProviders: serviceProviders)
+        self.limits = limits
+    }
+
     /// Creates a new AQL execution context with an execution engine of its own that behaves
     /// as in version 0.6.
     ///
@@ -230,6 +294,205 @@ public final class AQLExecutionContext: Sendable {
         var registry = AQLServiceRegistry()
         for provider in providers { registry.register(provider) }
         return registry
+    }
+
+    // MARK: - Work
+
+    /// Sets ``workUsed`` back to zero, so that later evaluations have the whole of
+    /// ``limits`` to themselves.
+    public func resetWorkUsed() {
+        workUsed = 0
+        largestCharge = 0
+        comparisonsExhaustedWork = false
+    }
+
+    /// The work that remains under ``limits``, or `nil` without limits.
+    var remainingWork: Int? {
+        limits.map { remaining(under: $0) }
+    }
+
+    /// The work that remains under the given limits.
+    ///
+    /// - Parameter limits: The limits.
+    /// - Returns: The work that remains, negative if none remains; `Int.min` if the difference
+    ///   is below the range of `Int`.
+    private func remaining(under limits: AQLEvaluationLimits) -> Int {
+        guard !comparisonsExhaustedWork else { return -1 }
+        let (remaining, overflow) = limits.maximumWork.subtractingReportingOverflow(workUsed)
+        return overflow ? .min : remaining
+    }
+
+    /// The largest size of interest when measuring a value against the work that remains, or
+    /// `nil` without limits.
+    ///
+    /// The size is never negative and leaves room for adding sizes without overflow.
+    var sizeLimit: Int? {
+        remainingWork.map { Swift.min(Swift.max(0, $0), Self.largestSizeLimit) }
+    }
+
+    /// The largest size that ``sizeLimit`` gives.
+    private static let largestSizeLimit = Int.max / 4
+
+    /// The error for work beyond the limits.
+    private func limitExceeded(_ limits: AQLEvaluationLimits) -> AQLExecutionError {
+        .workLimitExceeded(maximumWork: limits.maximumWork)
+    }
+
+    /// Charges work to ``workUsed``.
+    ///
+    /// Work that would exceed the limits is not charged, so the sum cannot overflow.
+    ///
+    /// - Parameter units: The work to charge.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the work would exceed
+    ///   the limits.
+    func charge(_ units: Int) throws {
+        guard let limits else { return }
+        guard units <= remaining(under: limits) else { throw limitExceeded(limits) }
+        workUsed += units
+    }
+
+    /// Charges the evaluation of one expression node.
+    ///
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if no work remains.
+    @inline(__always)
+    func chargeNode() throws {
+        guard limits != nil else { return }
+        try charge(1)
+    }
+
+    /// Adds two amounts of work, neither of them negative.
+    ///
+    /// Work beyond the range of `Int` exceeds every limit, so a sum beyond that range ends the
+    /// evaluation instead of being computed.
+    ///
+    /// - Parameters:
+    ///   - first: The first amount.
+    ///   - second: The second amount.
+    /// - Returns: The sum, or `Int.max` without limits if the sum is beyond the range of `Int`.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the sum is beyond the
+    ///   range of `Int`.
+    func addingWork(_ first: Int, _ second: Int) throws -> Int {
+        let (sum, overflow) = first.addingReportingOverflow(second)
+        guard overflow else { return sum }
+        guard let limits else { return .max }
+        throw limitExceeded(limits)
+    }
+
+    /// Checks that the given work fits within the work that remains, without charging it.
+    ///
+    /// - Parameter units: The work that an operation is about to do.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the work would exceed
+    ///   the limits.
+    func ensureWork(_ units: Int) throws {
+        guard let limits else { return }
+        guard units <= remaining(under: limits) else { throw limitExceeded(limits) }
+    }
+
+    /// Charges the size of a value that an operation produced (see ``AQLEvaluationLimits``),
+    /// and checks its nesting depth.
+    ///
+    /// - Parameter value: The value produced.
+    /// - Throws: ``AQLExecutionError/valueDepthLimitExceeded(maximumValueDepth:)`` if the value
+    ///   is nested more deeply than the limits allow, or
+    ///   ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if its size would exceed the work
+    ///   that remains.
+    func chargeSize(of value: (any EcoreValue)?) throws {
+        guard let limit = sizeLimit, let limits else { return }
+        let measure = AQLValueSize.measure(of: value, limit: limit, depthLimit: limits.maximumValueDepth)
+        largestCharge = Swift.max(largestCharge, (value as? String)?.utf8.count ?? measure.size)
+        guard measure.depth <= AQLValueSize.depthCap(limits.maximumValueDepth) else {
+            throw AQLExecutionError.valueDepthLimitExceeded(maximumValueDepth: limits.maximumValueDepth)
+        }
+        try charge(measure.size)
+    }
+
+    /// Charges the elements that a navigation returned, one for a single value.
+    ///
+    /// - Parameter value: The value returned.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the elements would
+    ///   exceed the work that remains.
+    func chargeElements(of value: (any EcoreValue)?) throws {
+        guard limits != nil else { return }
+        try charge(AQLValueSize.count(of: value))
+    }
+
+    /// Runs comparisons with a meter of the work that remains, and charges the steps taken.
+    ///
+    /// Once the meter is exhausted the comparisons give their answer for unequal values at
+    /// once, and the answer is discarded: the call throws instead, so that no value computed
+    /// with an exhausted meter is ever seen. Without limits, the meter never runs out and
+    /// nothing is charged.
+    ///
+    /// - Parameter body: The comparisons.
+    /// - Returns: The result of the comparisons.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the comparisons need
+    ///   more work than remains, and whatever the body throws.
+    func metered<Result>(_ body: (inout AQLWorkMeter) throws -> Result) throws -> Result {
+        guard let limits else {
+            var meter = AQLWorkMeter.unlimited
+            return try body(&meter)
+        }
+        var meter = AQLWorkMeter(remaining: remaining(under: limits))
+        let result = try body(&meter)
+        workUsed += meter.used
+        guard !meter.isExhausted else {
+            comparisonsExhaustedWork = true
+            throw limitExceeded(limits)
+        }
+        return result
+    }
+
+    /// Compares two values as ``AQLValues/areEqual(_:_:)`` does, charging each comparison.
+    ///
+    /// - Parameters:
+    ///   - lhs: The left value.
+    ///   - rhs: The right value.
+    /// - Returns: Whether the values are equal.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the comparison needs
+    ///   more work than remains.
+    func areEqual(_ lhs: (any EcoreValue)?, _ rhs: (any EcoreValue)?) throws -> Bool {
+        guard limits != nil else { return AQLValues.areEqual(lhs, rhs) }
+        return try metered { AQLValues.areEqual(lhs, rhs, meter: &$0) }
+    }
+
+    /// Whether a list holds an element equal to a value, charging each comparison.
+    ///
+    /// - Parameters:
+    ///   - items: The list to search.
+    ///   - value: The value to look for.
+    /// - Returns: Whether an equal element was found.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the search needs more
+    ///   work than remains.
+    func contains(_ items: [any EcoreValue], _ value: (any EcoreValue)?) throws -> Bool {
+        guard limits != nil else { return items.contains { AQLValues.areEqual($0, value) } }
+        return try metered { meter in items.contains { AQLValues.areEqual($0, value, meter: &meter) } }
+    }
+
+    /// Removes duplicates as ``AQLValues/distinct(_:)`` does, charging each comparison.
+    ///
+    /// - Parameter items: The elements.
+    /// - Returns: The distinct elements in their original order.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the comparisons need
+    ///   more work than remains.
+    func distinct(_ items: [any EcoreValue]) throws -> [any EcoreValue] {
+        guard limits != nil else { return AQLValues.distinct(items) }
+        return try metered { AQLValues.distinct(items, meter: &$0) }
+    }
+
+    /// Rethrows an error that ends the evaluation because of the limits.
+    ///
+    /// Code that recovers from errors of an operation calls this first, so that running out
+    /// of work is never mistaken for a missing feature or service. The error is rethrown in a
+    /// context without limits as well, as it can come from a limited evaluation nested in it.
+    ///
+    /// - Parameter error: The error caught.
+    /// - Throws: The error, if it is ``AQLExecutionError/workLimitExceeded(maximumWork:)`` or
+    ///   ``AQLExecutionError/valueDepthLimitExceeded(maximumValueDepth:)``.
+    func rethrowIfLimitExceeded(_ error: any Error) throws {
+        switch error {
+        case AQLExecutionError.workLimitExceeded, AQLExecutionError.valueDepthLimitExceeded: throw error
+        default: return
+        }
     }
 
     // MARK: - Diagnostics
@@ -449,10 +712,14 @@ public final class AQLExecutionContext: Sendable {
     ///   - elements: The elements.
     ///   - kind: The kind of collection to create.
     /// - Returns: The collection value.
-    func collection(_ elements: [any EcoreValue], kind: EcoreCollectionKind) -> EcoreValueArray {
-        let collection = AQLValues.collection(elements, kind: kind)
-        guard options.collectionKinds == .sequences else { return collection }
-        return AQLValues.collection(collection.values)
+    func collection(_ elements: [any EcoreValue], kind: EcoreCollectionKind) throws -> EcoreValueArray {
+        guard limits != nil else {
+            let collection = AQLValues.collection(elements, kind: kind)
+            guard options.collectionKinds == .sequences else { return collection }
+            return AQLValues.collection(collection.values)
+        }
+        let unique = kind.isUnique ? try distinct(elements) : elements
+        return EcoreValueArray(unique, kind: options.collectionKinds == .sequences ? .sequence : kind)
     }
 
     // MARK: - Variable Management
@@ -487,9 +754,14 @@ public final class AQLExecutionContext: Sendable {
 
     /// Get a variable value from the current scope or scope stack.
     ///
+    /// A name that is not a variable is read as a feature of `self`, which the ``limits``
+    /// charge one unit for each element read.
+    ///
     /// - Parameter name: Variable name
     /// - Returns: Variable value if found
-    /// - Throws: `AQLExecutionError` if variable not found
+    /// - Throws: `AQLExecutionError` if variable not found, or
+    ///   ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if reading the feature exceeds the
+    ///   limits.
     public func getVariable(_ name: String) async throws -> (any EcoreValue)? {
         // Check current scope first
         if let value = variables[name] {
@@ -513,6 +785,7 @@ public final class AQLExecutionContext: Sendable {
                 if let result = try? await executionEngine.navigate(
                     from: selfObject, property: name)
                 {
+                    try chargeElements(of: result)
                     return result
                 }
             }
@@ -594,7 +867,9 @@ public final class AQLExecutionContext: Sendable {
                     collected.append(contentsOf: AQLValues.elements(of: value) ?? [value])
                 }
             }
-            return collection(collected, kind: collectionKind(of: object))
+            let result = try collection(collected, kind: collectionKind(of: object))
+            try chargeElements(of: result)
+            return result
         }
         guard let eObject = object as? (any EObject) else {
             // Return nil for nil sources or non-EObject sources (null-safe navigation)
@@ -603,6 +878,7 @@ public final class AQLExecutionContext: Sendable {
 
         if dependencyRecorder.isRecording { recordRead(of: property, from: eObject) }
         let value = try await executionEngine.navigate(from: eObject, property: property)
+        try chargeElements(of: value)
         guard Self.hasNoValue(value), Self.isComputed(property, of: eObject),
             let service = services.find(
                 name: property, receiver: eObject, hasReceiver: true, argumentCount: 0,
@@ -629,6 +905,7 @@ public final class AQLExecutionContext: Sendable {
         do {
             return .value(try await navigate(from: object, property: property, range: nil))
         } catch {
+            try rethrowIfLimitExceeded(error)
             guard
                 let service = services.find(
                     name: property, receiver: object, hasReceiver: true, argumentCount: 0, customOnly: true)
@@ -703,9 +980,13 @@ public final class AQLExecutionContext: Sendable {
                 }
             }
             guard let value else { continue }
-            collected.append(contentsOf: AQLValues.elements(of: value) ?? [value])
+            let elements = AQLValues.elements(of: value) ?? [value]
+            try ensureWork(collected.count + elements.count)
+            collected.append(contentsOf: elements)
         }
-        return collection(collected, kind: collectionKind(of: receiver))
+        let result = try collection(collected, kind: collectionKind(of: receiver))
+        try chargeElements(of: result)
+        return result
     }
 
     private static func hasNoValue(_ value: (any EcoreValue)?) -> Bool {
@@ -786,6 +1067,17 @@ public enum AQLExecutionError: Error, LocalizedError, Sendable {
     case typeError(String)
     case invalidOperation(String)
 
+    /// The evaluation needed more work than ``AQLEvaluationLimits/maximumWork`` allows.
+    ///
+    /// The associated value is the limit that the evaluation reached.
+    case workLimitExceeded(maximumWork: Int)
+
+    /// The evaluation produced a value nested more deeply than
+    /// ``AQLEvaluationLimits/maximumValueDepth`` allows.
+    ///
+    /// The associated value is the limit that the value exceeded.
+    case valueDepthLimitExceeded(maximumValueDepth: Int)
+
     public var errorDescription: String? {
         switch self {
         case .variableNotFound(let name):
@@ -794,6 +1086,10 @@ public enum AQLExecutionError: Error, LocalizedError, Sendable {
             return "Type error: \(message)"
         case .invalidOperation(let message):
             return "Invalid operation: \(message)"
+        case .workLimitExceeded(let maximumWork):
+            return "Evaluation exceeded its work limit (maximumWork) of \(maximumWork)"
+        case .valueDepthLimitExceeded(let maximumValueDepth):
+            return "Evaluation produced a value nested more deeply than its limit (maximumValueDepth) of \(maximumValueDepth)"
         }
     }
 }

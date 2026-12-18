@@ -111,6 +111,7 @@ public struct AQLCallExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         var receiver = try await source?.evaluate(in: context)
         var hasReceiver = source != nil
         var argumentExpressions = arguments
@@ -206,6 +207,7 @@ public struct AQLCallExpression: AQLExpression {
         do {
             return .value(try await context.navigate(from: element, property: methodName))
         } catch {
+            try context.rethrowIfLimitExceeded(error)
             return .missing
         }
     }
@@ -262,13 +264,33 @@ public struct AQLCallExpression: AQLExpression {
             AQLValues.coerceToCollection(receiver), kind: options.singleValueCollections.kind)
     }
 
+    /// The value of the feature named like the call, if the receiver has one.
+    ///
+    /// - Parameters:
+    ///   - receiver: The object to navigate from.
+    ///   - context: The context to navigate in.
+    /// - Returns: The value of the feature, or `nil` if the navigation fails.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the navigation
+    ///   exceeds the limits of the context.
+    @MainActor
+    private func navigation(of receiver: (any EcoreValue)?, in context: AQLExecutionContext) async throws
+        -> (any EcoreValue)?
+    {
+        do {
+            return try await context.navigate(from: receiver, property: methodName)
+        } catch {
+            try context.rethrowIfLimitExceeded(error)
+            return nil
+        }
+    }
+
     /// Handles calls for which no service exists.
     @MainActor
     private func fallback(
         receiver: (any EcoreValue)?, argumentCount: Int, in context: AQLExecutionContext
     ) async throws -> (any EcoreValue)? {
         if receiver is any EObject {
-            if argumentCount == 0, let value = try? await context.navigate(from: receiver, property: methodName) {
+            if argumentCount == 0, let value = try await navigation(of: receiver, in: context) {
                 return value
             }
             // TODO: Delegate to execution engine for EOperation invocation
@@ -352,16 +374,21 @@ struct AQLCallArguments {
     ///   - context: The context to evaluate in.
     /// - Returns: The type that the identifier names, or `nil` if the argument is not a bare
     ///   identifier.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if reading the
+    ///   identifier as a feature of `self` exceeds the limits of the context.
     @MainActor
     private static func typeArgument(_ expression: any AQLExpression, in context: AQLExecutionContext)
         async throws -> (any EcoreValue)?
     {
         guard let variable = expression as? AQLVariableExpression else { return nil }
-        if let bound = try? await context.getVariable(variable.name),
-            AQLTypeDescriptor(value: bound) != nil
-        {
-            return bound
+        let bound: (any EcoreValue)?
+        do {
+            bound = try await context.getVariable(variable.name)
+        } catch {
+            try context.rethrowIfLimitExceeded(error)
+            bound = nil
         }
+        if let bound, AQLTypeDescriptor(value: bound) != nil { return bound }
         return AQLTypeDescriptor(qualifiedName: variable.name)
     }
 }

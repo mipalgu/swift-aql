@@ -77,8 +77,25 @@ public struct AQLCollectionServices: AQLServiceProvider {
 
     private static func isTrue(_ value: (any EcoreValue)?) -> Bool { (value as? Bool) == true }
 
-    private static func contains(_ items: [any EcoreValue], _ value: (any EcoreValue)?) -> Bool {
-        items.contains { AQLValues.areEqual($0, value) }
+    /// Whether a list holds an element equal to a value, as AQL's `=` compares them.
+    ///
+    /// - Parameters:
+    ///   - items: The list to search.
+    ///   - value: The value to look for.
+    ///   - call: The call whose context charges the comparisons.
+    /// - Returns: Whether an equal element was found.
+    @MainActor
+    private static func contains(
+        _ items: [any EcoreValue], _ value: (any EcoreValue)?, in call: AQLServiceCall
+    ) throws -> Bool {
+        try call.context.contains(items, value)
+    }
+
+    /// Checks that a collection of the given number of elements fits within the work that
+    /// remains.
+    @MainActor
+    private static func ensureElements(_ count: Int, in call: AQLServiceCall) throws {
+        try call.context.ensureWork(count)
     }
 
     @MainActor
@@ -90,8 +107,8 @@ public struct AQLCollectionServices: AQLServiceProvider {
 
     /// The elements as a collection of the kind of the call's receiver.
     @MainActor
-    private static func result(_ items: [any EcoreValue], of call: AQLServiceCall) -> EcoreValueArray {
-        call.context.collection(items, kind: call.receiverKind)
+    private static func result(_ items: [any EcoreValue], of call: AQLServiceCall) throws -> EcoreValueArray {
+        try call.context.collection(items, kind: call.receiverKind)
     }
 
     @MainActor
@@ -100,7 +117,7 @@ public struct AQLCollectionServices: AQLServiceProvider {
         for element in call.receiverElements() {
             if isTrue(try await evaluate(call, element)) == keeping { result.append(element) }
         }
-        return Self.result(result, of: call)
+        return try Self.result(result, of: call)
     }
 
     /// The argument of an element-adding service as at most one element.
@@ -135,15 +152,51 @@ public struct AQLCollectionServices: AQLServiceProvider {
         return call.elements(0)
     }
 
-    private static func position(of value: (any EcoreValue)?, in items: [any EcoreValue], last: Bool) -> Int? {
+    @MainActor
+    private static func position(
+        of value: (any EcoreValue)?, in items: [any EcoreValue], last: Bool, context: AQLExecutionContext
+    ) throws -> Int? {
         let indices = Array(items.indices)
-        return (last ? indices.reversed() : indices).first { AQLValues.areEqual(items[$0], value) }
+        return try (last ? indices.reversed() : indices).first { try context.areEqual(items[$0], value) }
     }
 
     private static func flattened(_ items: [any EcoreValue]) -> [any EcoreValue] {
         items.flatMap { element -> [any EcoreValue] in
             AQLValues.elements(of: element).map(flattened) ?? [element]
         }
+    }
+
+    /// The elements of nested collections, as ``flattened(_:)`` gives them, checking the
+    /// elements against the work that remains while they are collected.
+    ///
+    /// - Parameters:
+    ///   - items: The elements to flatten.
+    ///   - context: The context whose work the elements are checked against.
+    /// - Returns: The elements that are not collections, in order.
+    /// - Throws: ``AQLExecutionError/workLimitExceeded(maximumWork:)`` if the elements exceed
+    ///   the work that remains.
+    @MainActor
+    private static func flattened(_ items: [any EcoreValue], in context: AQLExecutionContext) throws
+        -> [any EcoreValue]
+    {
+        guard context.limits != nil else { return flattened(items) }
+        var result: [any EcoreValue] = []
+        var visited = 0
+        var pending: [IndexingIterator<[any EcoreValue]>] = [items.makeIterator()]
+        while !pending.isEmpty {
+            guard let element = pending[pending.count - 1].next() else {
+                pending.removeLast()
+                continue
+            }
+            visited = try context.addingWork(visited, 1)
+            try context.ensureWork(visited)
+            if let nested = AQLValues.elements(of: element) {
+                pending.append(nested.makeIterator())
+            } else {
+                result.append(element)
+            }
+        }
+        return result
     }
 
     private static func numbers(_ items: [any EcoreValue], _ name: String) throws -> [any EcoreValue] {
@@ -205,7 +258,7 @@ public struct AQLCollectionServices: AQLServiceProvider {
         let lower = try call.integer(0)
         let upper = try call.integer(1)
         guard lower >= 1, lower <= upper, upper <= items.count else { return nil }
-        return result(Array(items[(lower - 1)..<upper]), of: call)
+        return try result(Array(items[(lower - 1)..<upper]), of: call)
     }
 
     // MARK: - Services
@@ -215,12 +268,12 @@ public struct AQLCollectionServices: AQLServiceProvider {
         var list: [AQLService] = []
         func add(
             _ names: [String], arity: ClosedRange<Int> = 0...0, types: Bool = false,
-            _ body: @escaping AQLServiceImplementation
+            traits: AQLServiceTraits = [], _ body: @escaping AQLServiceImplementation
         ) {
             for name in names {
                 list.append(
                     AQLService(
-                        name, receiver: .collection, arity: arity, acceptsTypeArguments: types,
+                        name, receiver: .collection, arity: arity, acceptsTypeArguments: types, traits: traits,
                         implementation: body))
             }
         }
@@ -237,7 +290,7 @@ public struct AQLCollectionServices: AQLServiceProvider {
             return position >= 1 && position <= items.count ? items[position - 1] : nil
         }
         for (name, last) in [("indexOf", false), ("lastIndexOf", true)] {
-            add([name], arity: 1...1) { call in
+            add([name], arity: 1...1, traits: .iterates) { call in
                 let items = call.receiverElements()
                 if let lambda = call.argument(0) as? AQLLambda {
                     for (offset, element) in items.enumerated()
@@ -246,27 +299,34 @@ public struct AQLCollectionServices: AQLServiceProvider {
                     }
                     return call.context.usesOneBasedIndexOf ? 0 : -1
                 }
-                let found = Self.position(of: call.argument(0), in: items, last: last)
+                let found = try Self.position(of: call.argument(0), in: items, last: last, context: call.context)
                 if call.context.usesOneBasedIndexOf { return (found ?? -1) + 1 }
                 return found ?? -1
             }
         }
-        add(["includes", "contains"], arity: 1...1) { Self.contains($0.receiverElements(), $0.argument(0)) }
-        add(["excludes"], arity: 1...1) { !Self.contains($0.receiverElements(), $0.argument(0)) }
+        add(["includes", "contains"], arity: 1...1) { try Self.contains($0.receiverElements(), $0.argument(0), in: $0) }
+        add(["excludes"], arity: 1...1) { try !Self.contains($0.receiverElements(), $0.argument(0), in: $0) }
         add(["includesAll"], arity: 1...1) { call in
             let items = call.receiverElements()
-            return try Self.collectionArgument(call).allSatisfy { Self.contains(items, $0) }
+            return try Self.collectionArgument(call).allSatisfy { try Self.contains(items, $0, in: call) }
         }
         add(["excludesAll"], arity: 1...1) { call in
             let items = call.receiverElements()
-            return try !Self.collectionArgument(call).contains { Self.contains(items, $0) }
+            return try !Self.collectionArgument(call).contains { try Self.contains(items, $0, in: call) }
         }
         add(["count"], arity: 1...1) { call in
-            call.receiverElements().filter { AQLValues.areEqual($0, call.argument(0)) }.count
+            try call.receiverElements().filter { try call.context.areEqual($0, call.argument(0)) }.count
         }
-        add(["sum"]) { call in
+        add(["sum"], traits: .enlargesResult) { call in
             let items = call.receiverElements()
             if !items.isEmpty, items.allSatisfy({ $0 is String }) {
+                if call.context.limits != nil {
+                    var bytes = 0
+                    for case let text as String in items {
+                        bytes = try call.context.addingWork(bytes, text.utf8.count)
+                        try call.context.ensureWork(bytes)
+                    }
+                }
                 return items.compactMap { $0 as? String }.joined()
             }
             let values = try Self.numbers(items, call.name)
@@ -280,98 +340,114 @@ public struct AQLCollectionServices: AQLServiceProvider {
         add(["max"]) { try Self.extreme($0, wantsMax: true) }
 
         // Iterators
-        add(["select"], arity: 1...1) { try await Self.filter($0, keeping: true) }
-        add(["reject"], arity: 1...1) { try await Self.filter($0, keeping: false) }
-        add(["collect"], arity: 1...1) { call in
+        add(["select"], arity: 1...1, traits: .iterates) { try await Self.filter($0, keeping: true) }
+        add(["reject"], arity: 1...1, traits: .iterates) { try await Self.filter($0, keeping: false) }
+        add(["collect"], arity: 1...1, traits: [.iterates, .enlargesResult]) { call in
             var result: [any EcoreValue] = []
+            var produced = 0
             for element in call.receiverElements() {
                 guard let value = try await Self.evaluate(call, element) else { continue }
-                result.append(contentsOf: AQLValues.elements(of: value) ?? [value])
+                let elements = AQLValues.elements(of: value) ?? [value]
+                if let limit = call.context.sizeLimit {
+                    for added in elements {
+                        let nested = AQLValues.elements(of: added) == nil ? 0 : AQLValueSize.size(of: added, limit: limit)
+                        produced = try call.context.addingWork(produced, 1 + nested)
+                        try call.context.ensureWork(produced)
+                    }
+                }
+                result.append(contentsOf: elements)
             }
-            return Self.result(result, of: call)
+            return try Self.result(result, of: call)
         }
-        add(["any"], arity: 1...1) { call in
+        add(["any"], arity: 1...1, traits: .iterates) { call in
             for element in call.receiverElements() where Self.isTrue(try await Self.evaluate(call, element)) {
                 return element
             }
             return nil
         }
-        add(["exists"], arity: 1...1) { call in
+        add(["exists"], arity: 1...1, traits: .iterates) { call in
             for element in call.receiverElements() where Self.isTrue(try await Self.evaluate(call, element)) {
                 return true
             }
             return false
         }
-        add(["forAll"], arity: 1...1) { call in
+        add(["forAll"], arity: 1...1, traits: .iterates) { call in
             for element in call.receiverElements() where !Self.isTrue(try await Self.evaluate(call, element)) {
                 return false
             }
             return true
         }
-        add(["one"], arity: 1...1) { call in
+        add(["one"], arity: 1...1, traits: .iterates) { call in
             var matches = 0
             for element in call.receiverElements() where Self.isTrue(try await Self.evaluate(call, element)) {
                 matches += 1
             }
             return matches == 1
         }
-        add(["isUnique"], arity: 1...1) { call in
+        add(["isUnique"], arity: 1...1, traits: .iterates) { call in
             var keys: [any EcoreValue] = []
             for element in call.receiverElements() {
                 let key = try await Self.evaluate(call, element)
                 if let key {
-                    if Self.contains(keys, key) { return false }
+                    if try Self.contains(keys, key, in: call) { return false }
                     keys.append(key)
                 }
             }
             return true
         }
-        add(["sortedBy"], arity: 1...1) { call in
+        add(["sortedBy"], arity: 1...1, traits: .iterates) { call in
             let items = call.receiverElements()
             var keyed: [(key: (any EcoreValue)?, element: any EcoreValue)] = []
             for element in items { keyed.append((try await Self.evaluate(call, element), element)) }
-            let ordered = keyed.enumerated().sorted { lhs, rhs in
-                if let order = AQLValues.compare(lhs.element.key, rhs.element.key), order != .orderedSame {
-                    return order == .orderedAscending
+            let ordered = try call.context.metered { meter in
+                keyed.enumerated().sorted { lhs, rhs in
+                    _ = meter.step()
+                    if let order = AQLValues.compare(lhs.element.key, rhs.element.key), order != .orderedSame {
+                        return order == .orderedAscending
+                    }
+                    return lhs.offset < rhs.offset
                 }
-                return lhs.offset < rhs.offset
             }
-            return Self.result(ordered.map(\.element.element), of: call)
+            return try Self.result(ordered.map(\.element.element), of: call)
         }
-        add(["closure"], arity: 1...1) { call in
+        add(["closure"], arity: 1...1, traits: [.iterates, .enlargesResult]) { call in
             var result: [any EcoreValue] = []
             var pending = call.receiverElements()
             while !pending.isEmpty {
                 let element = pending.removeFirst()
                 guard let produced = try await Self.evaluate(call, element) else { continue }
-                for next in AQLValues.coerceToCollection(produced) where !Self.contains(result, next) {
+                for next in AQLValues.coerceToCollection(produced) where try !Self.contains(result, next, in: call) {
+                    try Self.ensureElements(result.count + 1, in: call)
                     result.append(next)
                     pending.append(next)
                 }
             }
             let kind = EcoreCollectionKind(ordered: call.receiverKind.isOrdered, unique: true)
-            return call.context.collection(result, kind: kind)
+            return try call.context.collection(result, kind: kind)
         }
-        add(["filter"], arity: 1...1, types: true) { call in
+        add(["filter"], arity: 1...1, types: true, traits: .reflects) { call in
             let type = try call.type(0)
-            return Self.result(call.receiverElements().filter(type.isKind), of: call)
+            return try Self.result(call.receiverElements().filter(type.isKind), of: call)
         }
 
         // Transformations
         add(["including"], arity: 1...1) { call in
-            Self.result(call.receiverElements() + Self.single(call), of: call)
+            try Self.ensureElements(call.receiverElements().count + 1, in: call)
+            return try Self.result(call.receiverElements() + Self.single(call), of: call)
         }
         add(["append"], arity: 1...1) { call in
+            try Self.ensureElements(call.receiverElements().count + 1, in: call)
             let added = Self.single(call)
             var items = call.receiverElements()
-            if call.receiverKind.isUnique { items.removeAll { Self.contains(added, $0) } }
-            return Self.result(items + added, of: call)
+            if call.receiverKind.isUnique { try items.removeAll { try Self.contains(added, $0, in: call) } }
+            return try Self.result(items + added, of: call)
         }
         add(["prepend"], arity: 1...1) { call in
-            Self.result(Self.single(call) + call.receiverElements(), of: call)
+            try Self.ensureElements(call.receiverElements().count + 1, in: call)
+            return try Self.result(Self.single(call) + call.receiverElements(), of: call)
         }
         add(["excluding"], arity: 1...1) { call in
-            Self.result(call.receiverElements().filter { !AQLValues.areEqual($0, call.argument(0)) }, of: call)
+            try Self.result(call.receiverElements().filter { try !call.context.areEqual($0, call.argument(0)) }, of: call)
         }
         add(["union"], arity: 1...1) { call in
             let other = try Self.collectionArgument(call)
@@ -380,48 +456,53 @@ public struct AQLCollectionServices: AQLServiceProvider {
             {
                 throw AQLExecutionError.typeError("union requires two sequences or two sets")
             }
+            try Self.ensureElements(call.receiverElements().count + other.count, in: call)
             let items = call.receiverElements() + other
             let keepsRepeats = !call.receiverKind.isUnique && call.context.options.sequenceUnion == .concatenation
-            return Self.result(keepsRepeats ? items : AQLValues.distinct(items), of: call)
+            return try Self.result(keepsRepeats ? items : call.context.distinct(items), of: call)
         }
         add(["concat", "addAll", "+"], arity: 1...1) { call in
-            Self.result(call.receiverElements() + (try Self.collectionArgument(call)), of: call)
+            let other = try Self.collectionArgument(call)
+            try Self.ensureElements(call.receiverElements().count + other.count, in: call)
+            return try Self.result(call.receiverElements() + other, of: call)
         }
-        add(["add"], arity: 1...1) { call in
+        add(["add"], arity: 1...1, traits: .enlargesResult) { call in
             try AQLBinaryExpression.addition(call.receiver, call.argument(0), in: call.context)
         }
         add(["intersection"], arity: 1...1) { call in
             let other = try Self.collectionArgument(call)
-            return Self.result(call.receiverElements().filter { Self.contains(other, $0) }, of: call)
+            return try Self.result(call.receiverElements().filter { try Self.contains(other, $0, in: call) }, of: call)
         }
         add(["sub", "difference", "removeAll"], arity: 1...1) { call in
             let other = try Self.collectionArgument(call)
-            return Self.result(call.receiverElements().filter { !Self.contains(other, $0) }, of: call)
+            return try Self.result(call.receiverElements().filter { try !Self.contains(other, $0, in: call) }, of: call)
         }
         add(["insertAt"], arity: 2...2) { call in
             var items = call.receiverElements()
             let position = try call.integer(0)
             guard position >= 1, position <= items.count + 1, let value = call.argument(1) else { return nil }
-            if call.receiverKind.isUnique { items.removeAll { AQLValues.areEqual($0, value) } }
+            try Self.ensureElements(items.count + 1, in: call)
+            if call.receiverKind.isUnique { try items.removeAll { try call.context.areEqual($0, value) } }
             items.insert(value, at: Swift.min(position - 1, items.count))
-            return Self.result(items, of: call)
+            return try Self.result(items, of: call)
         }
-        add(["reverse"]) { Self.result($0.receiverElements().reversed(), of: $0) }
-        add(["flatten"]) { Self.result(Self.flattened($0.receiverElements()), of: $0) }
+        add(["reverse"]) { try Self.result($0.receiverElements().reversed(), of: $0) }
+        add(["flatten"]) { try Self.result(try Self.flattened($0.receiverElements(), in: $0.context), of: $0) }
         let conversions: [(String, EcoreCollectionKind)] = [
             ("asSequence", .sequence), ("asOrderedSet", .orderedSet), ("asSet", .set), ("asBag", .bag),
         ]
         for (name, kind) in conversions {
-            add([name]) { $0.context.collection($0.receiverElements(), kind: kind) }
+            add([name]) { try $0.context.collection($0.receiverElements(), kind: kind) }
         }
         add(["drop"], arity: 1...1) { call in
-            Self.result(Array(call.receiverElements().dropFirst(Swift.max(0, try call.integer(0)))), of: call)
+            try Self.result(Array(call.receiverElements().dropFirst(Swift.max(0, try call.integer(0)))), of: call)
         }
         add(["dropRight"], arity: 1...1) { call in
-            Self.result(Array(call.receiverElements().dropLast(Swift.max(0, try call.integer(0)))), of: call)
+            try Self.result(Array(call.receiverElements().dropLast(Swift.max(0, try call.integer(0)))), of: call)
         }
         add(["subSequence", "subOrderedSet"], arity: 2...2) { try Self.slice($0) }
         add(["sep"], arity: 1...1) { call in
+            try Self.ensureElements(2 * call.receiverElements().count, in: call)
             var result: [any EcoreValue] = []
             for (offset, element) in call.receiverElements().enumerated() {
                 if offset > 0, let separator = call.argument(0) { result.append(separator) }
@@ -434,6 +515,7 @@ public struct AQLCollectionServices: AQLServiceProvider {
             if items.isEmpty, call.arguments.count == 4, call.argument(3) as? Bool == false {
                 return EcoreValueArray([])
             }
+            try Self.ensureElements(2 * items.count + 1, in: call)
             var result: [any EcoreValue] = []
             if let prefix = call.argument(0) { result.append(prefix) }
             for (offset, element) in items.enumerated() {

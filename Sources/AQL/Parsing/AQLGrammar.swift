@@ -30,6 +30,31 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         cursor.syntaxError(message)
     }
 
+    /// Enters one more level of nesting.
+    ///
+    /// Every call is paired with a call of ``leaveNesting()`` once the nested part is read.
+    ///
+    /// - Throws: ``AQLSyntaxError`` with the code ``AQLDiagnosticCode/nestingTooDeep`` if the
+    ///   level would exceed the ``AQLTokenCursor/maximumNestingDepth`` of the cursor; the
+    ///   level is then not entered.
+    @inline(never)
+    mutating func enterNesting() throws {
+        guard let maximum = cursor.maximumNestingDepth, cursor.nestingDepth >= maximum else {
+            cursor.nestingDepth += 1
+            return
+        }
+        throw AQLSyntaxError(
+            SourceDiagnostic(
+                severity: .error, code: AQLDiagnosticCode.nestingTooDeep,
+                message: "Expressions are nested more deeply than the limit of \(maximum)",
+                range: cursor.errorRange))
+    }
+
+    /// Leaves a level of nesting entered with ``enterNesting()``.
+    mutating func leaveNesting() {
+        cursor.nestingDepth -= 1
+    }
+
     /// Consumes a token of the given kind.
     mutating func expect(_ kind: AQLTokenKind) throws {
         try cursor.expect(kind)
@@ -75,10 +100,10 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         var name = try parseQualifiedName(describing: "type name")
         if cursor.currentKind == .leftParen {
             cursor.advance()
-            var arguments = [try parseTypeName()]
+            var arguments = [!cursor.limitsNesting ? try parseTypeName() : try parseNestedTypeName()]
             while cursor.currentKind == .comma {
                 cursor.advance()
-                arguments.append(try parseTypeName())
+                arguments.append(!cursor.limitsNesting ? try parseTypeName() : try parseNestedTypeName())
             }
             try expect(.rightParen)
             name += "(" + arguments.joined(separator: ", ") + ")"
@@ -86,11 +111,45 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         return name
     }
 
+    /// Parses a type name one level of nesting deeper.
+    @inline(never)
+    private mutating func parseNestedTypeName() throws -> String {
+        try enterNesting()
+        defer { leaveNesting() }
+        return try parseTypeName()
+    }
+
     // MARK: - Operators
 
     /// Parses an expression.
+    ///
+    /// The expression is one level of nesting deeper than the one that contains it.
     mutating func parseExpression() throws -> any AQLExpression {
-        try parseImplies()
+        !cursor.limitsNesting ? try parseImplies() : try parseNestedExpression()
+    }
+
+    /// Parses an expression one level of nesting deeper.
+    @inline(never)
+    private mutating func parseNestedExpression() throws -> any AQLExpression {
+        try enterNesting()
+        defer { leaveNesting() }
+        return try parseImplies()
+    }
+
+    /// Parses the right operand of `implies` one level of nesting deeper.
+    @inline(never)
+    private mutating func parseNestedImplies() throws -> any AQLExpression {
+        try enterNesting()
+        defer { leaveNesting() }
+        return try parseImplies()
+    }
+
+    /// Parses the operand of a unary operator one level of nesting deeper.
+    @inline(never)
+    private mutating func parseNestedUnary() throws -> any AQLExpression {
+        try enterNesting()
+        defer { leaveNesting() }
+        return try parseUnary()
     }
 
     /// Parses `implies`, the loosest binding operator, which associates to the right.
@@ -99,7 +158,7 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         let left = try parseLogicalOr()
         guard case .keyword(AQLSyntax.impliesKeyword) = cursor.currentKind else { return left }
         cursor.advance()
-        let right = try parseImplies()
+        let right = !cursor.limitsNesting ? try parseImplies() : try parseNestedImplies()
         return AQLBinaryExpression(left: left, op: .implies, right: right, origin: cursor.origin(from: start))
     }
 
@@ -195,11 +254,11 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         switch cursor.currentKind {
         case .keyword(AQLSyntax.notKeyword):
             cursor.advance()
-            let operand = try parseUnary()
+            let operand = !cursor.limitsNesting ? try parseUnary() : try parseNestedUnary()
             return AQLUnaryExpression(op: .not, operand: operand, origin: cursor.origin(from: start))
         case .operator(AQLSyntax.minus):
             cursor.advance()
-            let operand = try parseUnary()
+            let operand = !cursor.limitsNesting ? try parseUnary() : try parseNestedUnary()
             return AQLUnaryExpression(op: .negate, operand: operand, origin: cursor.origin(from: start))
         default:
             return try parseNavigation()
@@ -291,8 +350,8 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         let header = try parseLambdaHeader()
         let iterator = header?.name ?? AQLSyntax.selfVariable
         let usesImplicitIterator = header == nil
-        if usesImplicitIterator { cursor.implicitReceiverDepth += 1 }
-        defer { if usesImplicitIterator { cursor.implicitReceiverDepth -= 1 } }
+        if usesImplicitIterator { cursor.changeImplicitReceiverDepth(by: 1) }
+        defer { if usesImplicitIterator { cursor.changeImplicitReceiverDepth(by: -1) } }
         let body = try parseExpression()
         try expect(.rightParen)
         return AQLCollectionExpression(
@@ -461,8 +520,8 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         try expect(.leftParen)
         let takesTypes = operation.map { AQLSyntax.typeArgumentOperationNames.contains($0) } ?? false
         let iterates = afterArrow && (operation.map { AQLSyntax.iteratorOperationNames.contains($0) } ?? false)
-        if takesTypes { cursor.typeArgumentDepth += 1 }
-        defer { if takesTypes { cursor.typeArgumentDepth -= 1 } }
+        if takesTypes { cursor.changeTypeArgumentDepth(by: 1) }
+        defer { if takesTypes { cursor.changeTypeArgumentDepth(by: -1) } }
         var arguments: [any AQLExpression] = []
         if cursor.currentKind != .rightParen {
             while true {
@@ -484,8 +543,8 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
                 iterator: header.name, iteratorType: header.type, body: body, origin: cursor.origin(from: start))
         }
         if iterates {
-            cursor.implicitReceiverDepth += 1
-            defer { cursor.implicitReceiverDepth -= 1 }
+            cursor.changeImplicitReceiverDepth(by: 1)
+            defer { cursor.changeImplicitReceiverDepth(by: -1) }
             let body = try parseExpression()
             return AQLLambdaExpression(
                 iterator: AQLSyntax.selfVariable, body: body, origin: cursor.origin(from: start))
@@ -511,11 +570,14 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         var type: String?
         if cursor.currentKind == .colon {
             cursor.advance()
-            guard let parsed = try? parseTypeName() else {
+            do {
+                type = try parseTypeName()
+            } catch let error as AQLSyntaxError where error.diagnostic.code == AQLDiagnosticCode.nestingTooDeep {
+                throw error
+            } catch {
                 cursor.position = saved
                 return nil
             }
-            type = parsed
         }
 
         guard cursor.currentKind == .pipe else {

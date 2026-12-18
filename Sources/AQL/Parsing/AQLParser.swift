@@ -47,8 +47,32 @@ public struct AQLParseResult: Sendable {
 /// the end of the line.
 public struct AQLParser: Sendable {
 
+    /// The deepest nesting of expressions that the parser reads, or `nil` (the default) for
+    /// no limit.
+    ///
+    /// The whole expression is at depth 1. Every expression written inside another one is
+    /// one level deeper: an expression in brackets, an element of a collection literal, an
+    /// argument of a call, the body of an iterator, the parts of a conditional and of a let
+    /// expression, the operand of `not` and of a unary minus, and the right operand of
+    /// `implies`. A type name written inside the brackets of another type name is one level
+    /// deeper as well. Operands of the other binary operators and navigation with `.` and `->`
+    /// add no level: `a + b * c` and `a.b->size()` are at depth 1, and `(a + b) * c` reaches
+    /// depth 2.
+    ///
+    /// Text nested more deeply is reported as a diagnostic with the code
+    /// ``AQLDiagnosticCode/nestingTooDeep`` instead of being read further. Without a limit, the
+    /// parser reads nesting as deep as its stack allows.
+    public var maximumNestingDepth: Int?
+
     /// Creates a parser.
     public init() {}
+
+    /// Creates a parser that reads expressions nested at most to the given depth.
+    ///
+    /// - Parameter maximumNestingDepth: The deepest nesting to read, or `nil` for no limit.
+    public init(maximumNestingDepth: Int?) {
+        self.maximumNestingDepth = maximumNestingDepth
+    }
 
     /// Parses one expression from text.
     ///
@@ -78,6 +102,7 @@ public struct AQLParser: Sendable {
         let endToken = AQLToken(kind: .eof, range: Self.endRange(of: source))
         var cursor = AQLTokenCursor(
             tokens: tokenisation.tokens.filter { !$0.isComment } + [endToken])
+        cursor.maximumNestingDepth = maximumNestingDepth
 
         var expression: (any AQLExpression)?
         do {

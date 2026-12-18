@@ -30,13 +30,82 @@ public struct AQLTokenCursor: Sendable {
 
     /// How many iterator bodies or postconditions enclose the expression being parsed.
     ///
-    /// Inside them, calls without a receiver apply to the implicit `self`.
-    public var implicitReceiverDepth: Int
+    /// Inside them, calls without a receiver apply to the implicit `self`. A depth beyond the
+    /// range of `Int32` is held as the nearest value in that range.
+    public var implicitReceiverDepth: Int {
+        get { Int(Int32(truncatingIfNeeded: scopeDepths)) }
+        set {
+            let depth = UInt32(bitPattern: Int32(clamping: newValue))
+            scopeDepths = AQLPackedPair.replacingLow(of: scopeDepths, with: depth)
+        }
+    }
 
     /// How many argument lists of type operations enclose the expression being parsed.
     ///
-    /// Inside them, qualified names denote types.
-    public var typeArgumentDepth: Int = 0
+    /// Inside them, qualified names denote types. A depth beyond the range of `Int32` is held
+    /// as the nearest value in that range.
+    public var typeArgumentDepth: Int {
+        get { Int(Int32(truncatingIfNeeded: scopeDepths >> AQLPackedPair.highShift)) }
+        set {
+            let depth = UInt32(bitPattern: Int32(clamping: newValue))
+            scopeDepths = AQLPackedPair.replacingHigh(of: scopeDepths, with: depth)
+        }
+    }
+
+    /// Changes ``implicitReceiverDepth`` by an amount.
+    ///
+    /// A result beyond the range of `Int32` is held as the nearest value in that range.
+    ///
+    /// - Parameter change: The amount to add to the depth.
+    mutating func changeImplicitReceiverDepth(by change: Int32) {
+        implicitReceiverDepth = Int(clamping: Int64(implicitReceiverDepth) + Int64(change))
+    }
+
+    /// Changes ``typeArgumentDepth`` by an amount.
+    ///
+    /// A result beyond the range of `Int32` is held as the nearest value in that range.
+    ///
+    /// - Parameter change: The amount to add to the depth.
+    mutating func changeTypeArgumentDepth(by change: Int32) {
+        typeArgumentDepth = Int(clamping: Int64(typeArgumentDepth) + Int64(change))
+    }
+
+    /// The deepest nesting of expressions that the grammar reads, or `nil` (the default) for
+    /// no limit.
+    ///
+    /// Deeper nesting is reported as an ``AQLSyntaxError`` with the code
+    /// ``AQLDiagnosticCode/nestingTooDeep``. ``AQLParser/maximumNestingDepth`` describes how
+    /// the depth is counted. A negative limit counts as zero, and a limit beyond the range of
+    /// `UInt32` as the largest limit in that range.
+    public var maximumNestingDepth: Int? {
+        get { limitsNesting ? Int(UInt32(truncatingIfNeeded: nesting)) : nil }
+        set {
+            let maximum = newValue.map {
+                Swift.min(UInt32(clamping: Swift.max(0, $0)), AQLPackedPair.unlimited - 1)
+            }
+            nesting = AQLPackedPair.replacingLow(of: nesting, with: maximum ?? AQLPackedPair.unlimited)
+        }
+    }
+
+    /// Whether the cursor has a ``maximumNestingDepth``.
+    var limitsNesting: Bool { UInt32(truncatingIfNeeded: nesting) != AQLPackedPair.unlimited }
+
+    /// How many expressions the grammar is reading inside one another.
+    var nestingDepth: Int {
+        get { Int(UInt32(truncatingIfNeeded: nesting >> AQLPackedPair.highShift)) }
+        set { nesting = AQLPackedPair.replacingHigh(of: nesting, with: UInt32(clamping: newValue)) }
+    }
+
+    /// The implicit receiver depth (low half) and the type argument depth (high half), each
+    /// as the bits of an `Int32`.
+    ///
+    /// The depths share one word, and so do the nesting limit and depth, so that the cursor
+    /// stays as small as the grammar's recursion needs it to be.
+    private var scopeDepths: UInt64 = 0
+
+    /// The nesting limit (low half, ``AQLPackedPair/unlimited`` for none) and the nesting depth
+    /// (high half).
+    private var nesting = UInt64(AQLPackedPair.unlimited)
 
     /// Whether a token ends the expression, as decided by the host.
     private let terminator: Terminator
@@ -56,8 +125,8 @@ public struct AQLTokenCursor: Sendable {
     ) {
         self.tokens = tokens
         self.position = position
-        self.implicitReceiverDepth = implicitReceiverDepth
         self.terminator = terminator
+        self.implicitReceiverDepth = implicitReceiverDepth
     }
 
     /// The current token, or `nil` after the last.
@@ -146,5 +215,37 @@ public struct AQLTokenCursor: Sendable {
             throw syntaxError("Expected \(kind) but found \(currentKind)")
         }
         advance()
+    }
+}
+
+/// Two 32-bit halves of a 64-bit word.
+enum AQLPackedPair {
+    /// The nesting limit that stands for no limit.
+    static let unlimited = UInt32.max
+
+    /// The position of the high half.
+    static let highShift: UInt64 = 32
+
+    /// The bits of the low half.
+    static let lowMask: UInt64 = 0xFFFF_FFFF
+
+    /// The word with its low half replaced.
+    ///
+    /// - Parameters:
+    ///   - word: The word.
+    ///   - low: The new low half.
+    /// - Returns: The word with the new low half.
+    static func replacingLow(of word: UInt64, with low: UInt32) -> UInt64 {
+        (word & ~lowMask) | UInt64(low)
+    }
+
+    /// The word with its high half replaced.
+    ///
+    /// - Parameters:
+    ///   - word: The word.
+    ///   - high: The new high half.
+    /// - Returns: The word with the new high half.
+    static func replacingHigh(of word: UInt64, with high: UInt32) -> UInt64 {
+        (word & lowMask) | (UInt64(high) << highShift)
     }
 }

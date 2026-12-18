@@ -36,6 +36,7 @@ public struct AQLTypeLiteralExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         let type = AQLTypeDescriptor(packageName: packageName, typeName: typeName)
         return try context.typeBindings?.resolve(type.qualifiedName) ?? type
     }

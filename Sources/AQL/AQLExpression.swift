@@ -53,6 +53,7 @@ public struct AQLVariableExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         return try await context.getVariable(name)
     }
 }
@@ -82,6 +83,7 @@ public struct AQLNavigationExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         let sourceValue = try await source.evaluate(in: context)
 
         if sourceValue == nil {
@@ -95,6 +97,7 @@ public struct AQLNavigationExpression: AQLExpression {
         do {
             return try await context.navigate(from: sourceValue, property: property, range: origin.range)
         } catch {
+            try context.rethrowIfLimitExceeded(error)
             // Fall back to a zero-argument service registered by the client, unless the
             // navigation applies to each element of a collection.
             if context.options.dotCalls == .collection || AQLValues.elements(of: sourceValue) == nil,
@@ -127,6 +130,7 @@ public struct AQLLiteralExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         return value
     }
 }
@@ -166,13 +170,21 @@ public struct AQLStringInterpolationExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         var result = ""
 
         for part in parts {
+            if context.limits != nil {
+                try context.ensureWork(context.addingWork(result.utf8.count, part.literal.utf8.count))
+            }
             result += part.literal
             if let expr = part.expression {
                 let val = try await expr.evaluate(in: context)
                 if let val = val {
+                    if let limit = context.sizeLimit {
+                        let bound = AQLValueSize.interpolationBound(of: val, limit: limit)
+                        try context.ensureWork(context.addingWork(result.utf8.count, bound))
+                    }
                     result += "\(val)"
                 } else {
                     result += "null"
@@ -180,6 +192,7 @@ public struct AQLStringInterpolationExpression: AQLExpression {
             }
         }
 
+        try context.chargeSize(of: result)
         return result
     }
 }

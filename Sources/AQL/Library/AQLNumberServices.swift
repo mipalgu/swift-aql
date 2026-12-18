@@ -127,7 +127,7 @@ public struct AQLNumberServices: AQLServiceProvider {
     /// The services offered.
     public var services: [AQLService] {
         [
-            AQLService("abs", receiver: .number) { call in
+            AQLService("abs", receiver: .number, traits: []) { call in
                 if let value = AQLValues.integer(call.receiver) {
                     if value != .min { return abs(value) }
                 } else if let real = AQLValues.numericValue(call.receiver) {
@@ -136,20 +136,20 @@ public struct AQLNumberServices: AQLServiceProvider {
                 if let receiver = call.receiver, let value = AQLNumbers.magnitude(receiver) { return value }
                 return abs(AQLValues.numericValue(call.receiver) ?? 0)
             },
-            AQLService("min", receiver: .number, arity: 1) { try Self.pick($0, wantsMax: false) },
-            AQLService("max", receiver: .number, arity: 1) { try Self.pick($0, wantsMax: true) },
-            AQLService("floor", receiver: .number) { try Self.integral($0, .down, .down) },
-            AQLService("ceil", receiver: .number) { try Self.integral($0, .up, .up) },
-            AQLService("round", receiver: .number) {
+            AQLService("min", receiver: .number, arity: 1, traits: []) { try Self.pick($0, wantsMax: false) },
+            AQLService("max", receiver: .number, arity: 1, traits: []) { try Self.pick($0, wantsMax: true) },
+            AQLService("floor", receiver: .number, traits: []) { try Self.integral($0, .down, .down) },
+            AQLService("ceil", receiver: .number, traits: []) { try Self.integral($0, .up, .up) },
+            AQLService("round", receiver: .number, traits: []) {
                 try Self.integral($0, .toNearestOrAwayFromZero, .toNearestOrAwayFromZero)
             },
-            AQLService("div", receiver: .number, arity: 1) {
+            AQLService("div", receiver: .number, arity: 1, traits: []) {
                 try Self.integerOperation($0, .division) { $0.dividedReportingOverflow(by: $1) }
             },
-            AQLService("mod", receiver: .number, arity: 1) {
+            AQLService("mod", receiver: .number, arity: 1, traits: []) {
                 try Self.integerOperation($0, .remainder) { $0.remainderReportingOverflow(dividingBy: $1) }
             },
-            AQLService("add", receiver: .number, arity: 1) { call in
+            AQLService("add", receiver: .number, arity: 1, traits: []) { call in
                 try AQLBinaryExpression.addition(call.receiver, call.argument(0), in: call.context)
             },
         ]

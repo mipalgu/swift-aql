@@ -78,6 +78,7 @@ public struct AQLLetExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
         // Push new scope
         context.pushScope()
         defer { context.popScope() }

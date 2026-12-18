@@ -44,10 +44,14 @@ public struct AQLCollectionLiteralExpression: AQLExpression {
 
     @MainActor
     public func evaluate(in context: AQLExecutionContext) async throws -> (any EcoreValue)? {
+        try context.chargeNode()
+        try context.ensureWork(elements.count)
         var values: [any EcoreValue] = []
         for element in elements {
             if let value = try await element.evaluate(in: context) { values.append(value) }
         }
-        return context.collection(values, kind: kind)
+        let collection = try context.collection(values, kind: kind)
+        try context.chargeSize(of: collection)
+        return collection
     }
 }
