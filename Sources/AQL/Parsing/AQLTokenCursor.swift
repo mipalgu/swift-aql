@@ -77,6 +77,11 @@ public struct AQLTokenCursor: Sendable {
     /// ``AQLDiagnosticCode/nestingTooDeep``. ``AQLParser/maximumNestingDepth`` describes how
     /// the depth is counted. A negative limit counts as zero, and a limit beyond the range of
     /// `UInt32` as the largest limit in that range.
+    ///
+    /// This limit is independent of ``maximumTreeDepth``. A caller that reads expressions from
+    /// untrusted text sets both: ``maximumNestingDepth`` bounds the parser's own recursion on
+    /// brackets and other nested constructs, while ``maximumTreeDepth`` bounds the depth of the
+    /// resulting expression tree.
     public var maximumNestingDepth: Int? {
         get { limitsNesting ? Int(UInt32(truncatingIfNeeded: nesting)) : nil }
         set {
@@ -87,6 +92,20 @@ public struct AQLTokenCursor: Sendable {
         }
     }
 
+    /// The greatest depth of the expression tree that the grammar builds, or `nil` (the default)
+    /// for no limit.
+    ///
+    /// A node deeper than this limit is reported as an ``AQLSyntaxError`` with the code
+    /// ``AQLDiagnosticCode/treeTooDeep`` instead of being constructed.
+    /// ``AQLParser/maximumTreeDepth`` defines how tree depth is counted. Any `Int` value is
+    /// stored as given; a limit below one allows no node.
+    ///
+    /// This limit is independent of ``maximumNestingDepth``. A caller that reads expressions from
+    /// untrusted text sets both: ``maximumNestingDepth`` bounds the parser's own recursion on
+    /// brackets and other nested constructs, while ``maximumTreeDepth`` bounds everything that
+    /// walks or releases the resulting tree.
+    public var maximumTreeDepth: Int?
+
     /// Whether the cursor has a ``maximumNestingDepth``.
     var limitsNesting: Bool { UInt32(truncatingIfNeeded: nesting) != AQLPackedPair.unlimited }
 
@@ -95,6 +114,9 @@ public struct AQLTokenCursor: Sendable {
         get { Int(UInt32(truncatingIfNeeded: nesting >> AQLPackedPair.highShift)) }
         set { nesting = AQLPackedPair.replacingHigh(of: nesting, with: UInt32(clamping: newValue)) }
     }
+
+    /// How many enclosing expression nodes are currently open above the subexpression being read.
+    var enclosingTreeDepth = 0
 
     /// The implicit receiver depth (low half) and the type argument depth (high half), each
     /// as the bits of an `Int32`.

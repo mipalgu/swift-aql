@@ -21,6 +21,9 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     /// The host hooks.
     var delegate: Delegate
 
+    /// The tree depth of the expression most recently returned by a grammar rule.
+    var lastDepth = 0
+
     // MARK: - Errors and helpers
 
     /// Builds the error for a problem at the current token.
@@ -53,6 +56,37 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     /// Leaves a level of nesting entered with ``enterNesting()``.
     mutating func leaveNesting() {
         cursor.nestingDepth -= 1
+    }
+
+    /// Checks that a node whose deepest child has depth `childDepth` (0 for a leaf) stays within
+    /// ``AQLTokenCursor/maximumTreeDepth``, and returns the depth of the new node.
+    ///
+    /// - Parameters:
+    ///   - childDepth: The greatest depth among the node's child expressions, or 0 for a leaf.
+    ///   - tokenPosition: The index of the token that would create the node.
+    /// - Returns: The depth of the new node (`childDepth + 1`).
+    /// - Throws: ``AQLSyntaxError`` with ``AQLDiagnosticCode/treeTooDeep`` if constructing the
+    ///   node would exceed the limit.
+    @inline(never)
+    private func nodeDepth(maxChildDepth childDepth: Int, atPosition tokenPosition: Int) throws -> Int {
+        if let maximum = cursor.maximumTreeDepth {
+            let combined =
+                cursor.enclosingTreeDepth > Int.max - childDepth
+                ? Int.max
+                : cursor.enclosingTreeDepth + childDepth
+            if combined >= maximum {
+                let range =
+                    tokenPosition >= 0 && tokenPosition < cursor.tokens.count
+                    ? cursor.tokens[tokenPosition].range
+                    : cursor.errorRange
+                throw AQLSyntaxError(
+                    SourceDiagnostic(
+                        severity: .error, code: AQLDiagnosticCode.treeTooDeep,
+                        message: "Expression tree is deeper than the limit of \(maximum)",
+                        range: range))
+            }
+        }
+        return childDepth == Int.max ? Int.max : childDepth + 1
     }
 
     /// Consumes a token of the given kind.
@@ -157,23 +191,37 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         let start = cursor.startPosition
         let left = try parseLogicalOr()
         guard case .keyword(AQLSyntax.impliesKeyword) = cursor.currentKind else { return left }
+        let leftDepth = lastDepth
+        let opPos = cursor.position
+        if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: leftDepth, atPosition: opPos) }
         cursor.advance()
+        cursor.enclosingTreeDepth += 1
         let right = !cursor.limitsNesting ? try parseImplies() : try parseNestedImplies()
+        cursor.enclosingTreeDepth -= 1
+        lastDepth = try nodeDepth(maxChildDepth: Swift.max(leftDepth, lastDepth), atPosition: opPos)
         return AQLBinaryExpression(left: left, op: .implies, right: right, origin: cursor.origin(from: start))
     }
 
     private mutating func parseLogicalOr() throws -> any AQLExpression {
         let start = cursor.startPosition
         var left = try parseLogicalAnd()
+        var leftDepth = lastDepth
         while true {
             let op: AQLBinaryExpression.Operator
             switch cursor.currentKind {
             case .keyword(AQLSyntax.orKeyword): op = .or
             case .keyword(AQLSyntax.xorKeyword): op = .xor
-            default: return left
+            default:
+                lastDepth = leftDepth
+                return left
             }
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: leftDepth, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let right = try parseLogicalAnd()
+            cursor.enclosingTreeDepth -= 1
+            leftDepth = try nodeDepth(maxChildDepth: Swift.max(leftDepth, lastDepth), atPosition: opPos)
             left = AQLBinaryExpression(left: left, op: op, right: right, origin: cursor.origin(from: start))
         }
     }
@@ -181,22 +229,36 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     private mutating func parseLogicalAnd() throws -> any AQLExpression {
         let start = cursor.startPosition
         var left = try parseComparison()
+        var leftDepth = lastDepth
         while case .keyword(AQLSyntax.andKeyword) = cursor.currentKind {
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: leftDepth, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let right = try parseComparison()
+            cursor.enclosingTreeDepth -= 1
+            leftDepth = try nodeDepth(maxChildDepth: Swift.max(leftDepth, lastDepth), atPosition: opPos)
             left = AQLBinaryExpression(left: left, op: .and, right: right, origin: cursor.origin(from: start))
         }
+        lastDepth = leftDepth
         return left
     }
 
     private mutating func parseComparison() throws -> any AQLExpression {
         let start = cursor.startPosition
         var left = try parseAdditive()
+        var leftDepth = lastDepth
         while let op = comparisonOperator() {
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: leftDepth, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let right = try parseAdditive()
+            cursor.enclosingTreeDepth -= 1
+            leftDepth = try nodeDepth(maxChildDepth: Swift.max(leftDepth, lastDepth), atPosition: opPos)
             left = AQLBinaryExpression(left: left, op: op, right: right, origin: cursor.origin(from: start))
         }
+        lastDepth = leftDepth
         return left
     }
 
@@ -217,15 +279,23 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     private mutating func parseAdditive() throws -> any AQLExpression {
         let start = cursor.startPosition
         var left = try parseMultiplicative()
+        var leftDepth = lastDepth
         while true {
             let op: AQLBinaryExpression.Operator
             switch cursor.currentKind {
             case .operator(AQLSyntax.plus): op = .add
             case .operator(AQLSyntax.minus): op = .subtract
-            default: return left
+            default:
+                lastDepth = leftDepth
+                return left
             }
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: leftDepth, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let right = try parseMultiplicative()
+            cursor.enclosingTreeDepth -= 1
+            leftDepth = try nodeDepth(maxChildDepth: Swift.max(leftDepth, lastDepth), atPosition: opPos)
             left = AQLBinaryExpression(left: left, op: op, right: right, origin: cursor.origin(from: start))
         }
     }
@@ -233,6 +303,7 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     private mutating func parseMultiplicative() throws -> any AQLExpression {
         let start = cursor.startPosition
         var left = try parseUnary()
+        var leftDepth = lastDepth
         while true {
             let op: AQLBinaryExpression.Operator
             switch cursor.currentKind {
@@ -240,10 +311,17 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
             case .slash where !cursor.atTerminator: op = .divide
             case .keyword(AQLSyntax.modKeyword): op = .mod
             case .keyword(AQLSyntax.divKeyword): op = .div
-            default: return left
+            default:
+                lastDepth = leftDepth
+                return left
             }
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: leftDepth, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let right = try parseUnary()
+            cursor.enclosingTreeDepth -= 1
+            leftDepth = try nodeDepth(maxChildDepth: Swift.max(leftDepth, lastDepth), atPosition: opPos)
             left = AQLBinaryExpression(left: left, op: op, right: right, origin: cursor.origin(from: start))
         }
     }
@@ -253,12 +331,22 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         let start = cursor.startPosition
         switch cursor.currentKind {
         case .keyword(AQLSyntax.notKeyword):
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 1, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let operand = !cursor.limitsNesting ? try parseUnary() : try parseNestedUnary()
+            cursor.enclosingTreeDepth -= 1
+            lastDepth = try nodeDepth(maxChildDepth: lastDepth, atPosition: opPos)
             return AQLUnaryExpression(op: .not, operand: operand, origin: cursor.origin(from: start))
         case .operator(AQLSyntax.minus):
+            let opPos = cursor.position
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 1, atPosition: opPos) }
             cursor.advance()
+            cursor.enclosingTreeDepth += 1
             let operand = !cursor.limitsNesting ? try parseUnary() : try parseNestedUnary()
+            cursor.enclosingTreeDepth -= 1
+            lastDepth = try nodeDepth(maxChildDepth: lastDepth, atPosition: opPos)
             return AQLUnaryExpression(op: .negate, operand: operand, origin: cursor.origin(from: start))
         default:
             return try parseNavigation()
@@ -271,9 +359,12 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     private mutating func parseNavigation() throws -> any AQLExpression {
         let start = cursor.startPosition
         var expression = try parsePrimary()
+        var currentDepth = lastDepth
         while true {
             switch cursor.currentKind {
             case .dot:
+                let dotPos = cursor.position
+                if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: currentDepth, atPosition: dotPos) }
                 cursor.advance()
                 let name: String
                 switch cursor.currentKind {
@@ -282,18 +373,27 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
                 }
                 cursor.advance()
                 if cursor.currentKind == .leftParen {
-                    let arguments = try parseCallArguments(forOperation: name)
+                    cursor.enclosingTreeDepth += 1
+                    let (arguments, maxArgDepth) = try parseCallArgumentsWithDepth(forOperation: name)
+                    cursor.enclosingTreeDepth -= 1
+                    currentDepth = try nodeDepth(maxChildDepth: Swift.max(currentDepth, maxArgDepth), atPosition: dotPos)
                     expression = delegate.makeCall(
                         name: name, receiver: expression, arguments: arguments,
                         origin: cursor.origin(from: start))
                 } else {
+                    currentDepth = try nodeDepth(maxChildDepth: currentDepth, atPosition: dotPos)
                     expression = AQLNavigationExpression(
                         source: expression, property: name, origin: cursor.origin(from: start))
                 }
             case .operator(AQLSyntax.arrow):
+                let arrowPos = cursor.position
+                if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: currentDepth, atPosition: arrowPos) }
                 cursor.advance()
-                expression = try parseCollectionOperation(source: expression, from: start)
+                expression = try parseCollectionOperation(
+                    source: expression, sourceDepth: currentDepth, from: start, atPosition: arrowPos)
+                currentDepth = lastDepth
             default:
+                lastDepth = currentDepth
                 return expression
             }
         }
@@ -301,7 +401,7 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
 
     /// Parses the operation after `->`.
     private mutating func parseCollectionOperation(
-        source: any AQLExpression, from start: SourcePosition?
+        source: any AQLExpression, sourceDepth: Int, from start: SourcePosition?, atPosition arrowPos: Int
     ) throws -> any AQLExpression {
         let name: String
         switch cursor.currentKind {
@@ -325,7 +425,8 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         case "last": operation = .last
         case "indexOf": operation = .indexOf
         default:
-            return try parseGenericCollectionOperation(named: name, source: source, from: start)
+            return try parseGenericCollectionOperation(
+                named: name, source: source, sourceDepth: sourceDepth, from: start, atPosition: arrowPos)
         }
 
         switch operation {
@@ -334,12 +435,16 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
                 cursor.advance()
                 try expect(.rightParen)
             }
+            lastDepth = try nodeDepth(maxChildDepth: sourceDepth, atPosition: arrowPos)
             return AQLCollectionExpression(
                 source: source, operation: operation, origin: cursor.origin(from: start))
         case .indexOf:
             try expect(.leftParen)
+            cursor.enclosingTreeDepth += 1
             let argument = try parseExpression()
+            cursor.enclosingTreeDepth -= 1
             try expect(.rightParen)
+            lastDepth = try nodeDepth(maxChildDepth: Swift.max(sourceDepth, lastDepth), atPosition: arrowPos)
             return AQLCollectionExpression(
                 source: source, operation: operation, body: argument, origin: cursor.origin(from: start))
         default:
@@ -352,8 +457,11 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
         let usesImplicitIterator = header == nil
         if usesImplicitIterator { cursor.changeImplicitReceiverDepth(by: 1) }
         defer { if usesImplicitIterator { cursor.changeImplicitReceiverDepth(by: -1) } }
+        cursor.enclosingTreeDepth += 1
         let body = try parseExpression()
+        cursor.enclosingTreeDepth -= 1
         try expect(.rightParen)
+        lastDepth = try nodeDepth(maxChildDepth: Swift.max(sourceDepth, lastDepth), atPosition: arrowPos)
         return AQLCollectionExpression(
             source: source, operation: operation, iterator: iterator, body: body,
             origin: cursor.origin(from: start))
@@ -361,12 +469,17 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
 
     /// Parses the arguments of a `->name(...)` operation that has no dedicated AQL node.
     private mutating func parseGenericCollectionOperation(
-        named name: String, source: any AQLExpression, from start: SourcePosition?
+        named name: String, source: any AQLExpression, sourceDepth: Int, from start: SourcePosition?,
+        atPosition arrowPos: Int
     ) throws -> any AQLExpression {
         var arguments: [any AQLExpression] = []
+        var maxArgDepth = 0
         if cursor.currentKind == .leftParen {
-            arguments = try parseCallArguments(forOperation: name, afterArrow: true)
+            cursor.enclosingTreeDepth += 1
+            (arguments, maxArgDepth) = try parseCallArgumentsWithDepth(forOperation: name, afterArrow: true)
+            cursor.enclosingTreeDepth -= 1
         }
+        lastDepth = try nodeDepth(maxChildDepth: Swift.max(sourceDepth, maxArgDepth), atPosition: arrowPos)
         return AQLCallExpression(
             source: source, methodName: name, arguments: arguments, usesArrow: true,
             origin: cursor.origin(from: start))
@@ -376,28 +489,36 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
 
     private mutating func parsePrimary() throws -> any AQLExpression {
         let start = cursor.startPosition
+        let pos = cursor.position
         switch cursor.currentKind {
         case .stringLiteral(let value):
+            lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: pos)
             cursor.advance()
             return AQLLiteralExpression(value: value, origin: cursor.origin(from: start))
         case .integerLiteral(let value):
+            lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: pos)
             cursor.advance()
             return AQLLiteralExpression(value: value, origin: cursor.origin(from: start))
         case .realLiteral(let value):
+            lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: pos)
             cursor.advance()
             return AQLLiteralExpression(value: value, origin: cursor.origin(from: start))
         case .booleanLiteral(let value):
+            lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: pos)
             cursor.advance()
             return AQLLiteralExpression(value: value, origin: cursor.origin(from: start))
         case .keyword(AQLSyntax.nullKeyword):
+            lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: pos)
             cursor.advance()
             return AQLLiteralExpression(value: nil, origin: cursor.origin(from: start))
         case .keyword(AQLSyntax.ifKeyword):
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 1, atPosition: pos) }
             cursor.advance()
-            return try parseConditional(from: start)
+            return try parseConditional(from: start, atPosition: pos)
         case .keyword(AQLSyntax.letKeyword):
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 1, atPosition: pos) }
             cursor.advance()
-            return try parseLet(from: start)
+            return try parseLet(from: start, atPosition: pos)
         case .identifier(let name), .keyword(let name):
             return try parseName(name)
         case .leftParen:
@@ -411,21 +532,29 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     }
 
     /// Parses the rest of `if condition then a else b endif`; `if` is already consumed.
-    private mutating func parseConditional(from start: SourcePosition?) throws -> any AQLExpression {
+    private mutating func parseConditional(from start: SourcePosition?, atPosition ifPos: Int) throws -> any AQLExpression {
+        cursor.enclosingTreeDepth += 1
         let condition = try parseExpression()
+        var maxChild = lastDepth
         try expectKeyword(AQLSyntax.thenKeyword)
         let thenExpression = try parseExpression()
+        maxChild = Swift.max(maxChild, lastDepth)
         try expectKeyword(AQLSyntax.elseKeyword)
         let elseExpression = try parseExpression()
+        maxChild = Swift.max(maxChild, lastDepth)
+        cursor.enclosingTreeDepth -= 1
         try expectKeyword(AQLSyntax.endifKeyword)
+        lastDepth = try nodeDepth(maxChildDepth: maxChild, atPosition: ifPos)
         return AQLConditionalExpression(
             condition: condition, thenExpression: thenExpression, elseExpression: elseExpression,
             origin: cursor.origin(from: start))
     }
 
     /// Parses the rest of `let x : T = e, y = f in body`; `let` is already consumed.
-    private mutating func parseLet(from start: SourcePosition?) throws -> any AQLExpression {
+    private mutating func parseLet(from start: SourcePosition?, atPosition letPos: Int) throws -> any AQLExpression {
+        cursor.enclosingTreeDepth += 1
         var bindings: [(String, any AQLExpression)] = []
+        var maxChild = 0
         while true {
             let name = try parseNameSegment(describing: "variable name")
             if cursor.currentKind == .colon {
@@ -434,11 +563,15 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
             }
             try expect(.operator(AQLSyntax.equals))
             bindings.append((name, try parseExpression()))
+            maxChild = Swift.max(maxChild, lastDepth)
             guard cursor.currentKind == .comma else { break }
             cursor.advance()
         }
         try expectKeyword(AQLSyntax.inKeyword)
         let body = try parseExpression()
+        maxChild = Swift.max(maxChild, lastDepth)
+        cursor.enclosingTreeDepth -= 1
+        lastDepth = try nodeDepth(maxChildDepth: maxChild, atPosition: letPos)
         return AQLLetExpression(bindings: bindings, body: body, origin: cursor.origin(from: start))
     }
 
@@ -447,18 +580,27 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     /// The current token must be the identifier or keyword `first`.
     private mutating func parseName(_ first: String) throws -> any AQLExpression {
         let start = cursor.startPosition
+        let namePos = cursor.position
         if AQLSyntax.collectionTypeNames.contains(first), cursor.peekKind() == .leftBrace {
-            return try parseCollectionLiteral(kind: first, from: start)
+            return try parseCollectionLiteral(kind: first, from: start, atPosition: namePos)
         }
 
-        if let hosted = try delegate.parsePrimary(named: first, cursor: &cursor) { return hosted }
+        if let hosted = try delegate.parsePrimary(named: first, cursor: &cursor) {
+            lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: namePos)
+            return hosted
+        }
 
         if cursor.peekKind() == .leftParen {
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 0, atPosition: namePos) }
             cursor.advance()
-            let arguments = try parseCallArguments(forOperation: first)
-            return makeBareCall(name: first, arguments: arguments, from: start)
+            cursor.enclosingTreeDepth += 1
+            let (arguments, maxArgDepth) = try parseCallArgumentsWithDepth(forOperation: first)
+            cursor.enclosingTreeDepth -= 1
+            return try makeBareCall(
+                name: first, arguments: arguments, maxArgDepth: maxArgDepth, from: start, atPosition: namePos)
         }
 
+        lastDepth = try nodeDepth(maxChildDepth: 0, atPosition: namePos)
         cursor.advance()
         var segments = [first]
         while cursor.currentKind == .doubleColon {
@@ -488,18 +630,26 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     }
 
     /// Parses `Kind{element, element}`.
-    private mutating func parseCollectionLiteral(kind: String, from start: SourcePosition?) throws -> any AQLExpression {
+    private mutating func parseCollectionLiteral(
+        kind: String, from start: SourcePosition?, atPosition kindPos: Int
+    ) throws -> any AQLExpression {
+        if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 0, atPosition: kindPos) }
         cursor.advance()
         try expect(.leftBrace)
         var elements: [any AQLExpression] = []
+        var maxChild = 0
         if cursor.currentKind != .rightBrace {
+            cursor.enclosingTreeDepth += 1
             while true {
                 elements.append(try parseExpression())
+                maxChild = Swift.max(maxChild, lastDepth)
                 guard cursor.currentKind == .comma else { break }
                 cursor.advance()
             }
+            cursor.enclosingTreeDepth -= 1
         }
         try expect(.rightBrace)
+        lastDepth = try nodeDepth(maxChildDepth: maxChild, atPosition: kindPos)
         let literalKind = AQLCollectionLiteralExpression.Kind(rawValue: kind) ?? .sequence
         return AQLCollectionLiteralExpression(
             kind: literalKind, elements: elements, origin: cursor.origin(from: start))
@@ -517,35 +667,53 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     mutating func parseCallArguments(
         forOperation operation: String? = nil, afterArrow: Bool = false
     ) throws -> [any AQLExpression] {
+        try parseCallArgumentsWithDepth(forOperation: operation, afterArrow: afterArrow).0
+    }
+
+    /// Parses call arguments and returns them together with the greatest tree depth among them.
+    private mutating func parseCallArgumentsWithDepth(
+        forOperation operation: String? = nil, afterArrow: Bool = false
+    ) throws -> ([any AQLExpression], Int) {
         try expect(.leftParen)
         let takesTypes = operation.map { AQLSyntax.typeArgumentOperationNames.contains($0) } ?? false
         let iterates = afterArrow && (operation.map { AQLSyntax.iteratorOperationNames.contains($0) } ?? false)
         if takesTypes { cursor.changeTypeArgumentDepth(by: 1) }
         defer { if takesTypes { cursor.changeTypeArgumentDepth(by: -1) } }
         var arguments: [any AQLExpression] = []
+        var maxDepth = 0
         if cursor.currentKind != .rightParen {
             while true {
                 arguments.append(try parseCallArgument(iterates: iterates))
+                maxDepth = Swift.max(maxDepth, lastDepth)
                 guard cursor.currentKind == .comma else { break }
                 cursor.advance()
             }
         }
         try expect(.rightParen)
-        return arguments
+        return (arguments, maxDepth)
     }
 
     /// Parses one call argument, which is a lambda or an expression.
     private mutating func parseCallArgument(iterates: Bool) throws -> any AQLExpression {
         let start = cursor.startPosition
+        let argPos = cursor.position
         if let header = try parseLambdaHeader() {
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 1, atPosition: argPos) }
+            cursor.enclosingTreeDepth += 1
             let body = try parseExpression()
+            cursor.enclosingTreeDepth -= 1
+            lastDepth = try nodeDepth(maxChildDepth: lastDepth, atPosition: argPos)
             return AQLLambdaExpression(
                 iterator: header.name, iteratorType: header.type, body: body, origin: cursor.origin(from: start))
         }
         if iterates {
+            if cursor.maximumTreeDepth != nil { _ = try nodeDepth(maxChildDepth: 1, atPosition: argPos) }
             cursor.changeImplicitReceiverDepth(by: 1)
             defer { cursor.changeImplicitReceiverDepth(by: -1) }
+            cursor.enclosingTreeDepth += 1
             let body = try parseExpression()
+            cursor.enclosingTreeDepth -= 1
+            lastDepth = try nodeDepth(maxChildDepth: lastDepth, atPosition: argPos)
             return AQLLambdaExpression(
                 iterator: AQLSyntax.selfVariable, body: body, origin: cursor.origin(from: start))
         }
@@ -593,16 +761,17 @@ struct AQLGrammar<Delegate: AQLParserDelegate> {
     /// Inside an iterator body, and for OCL type operations, the receiver is the implicit
     /// `self`.
     private mutating func makeBareCall(
-        name: String, arguments: [any AQLExpression], from start: SourcePosition?
-    ) -> any AQLExpression {
+        name: String, arguments: [any AQLExpression], maxArgDepth: Int, from start: SourcePosition?,
+        atPosition namePos: Int
+    ) throws -> any AQLExpression {
         let origin = cursor.origin(from: start)
         let implicitSelf = AQLVariableExpression(name: AQLSyntax.selfVariable)
-        if AQLSyntax.typeOperationNames.contains(name) {
-            return delegate.makeCall(name: name, receiver: implicitSelf, arguments: arguments, origin: origin)
-        }
-        let appliesToSelf = cursor.implicitReceiverDepth > 0
-            && !AQLSyntax.standaloneFunctionNames.contains(name)
+        let hasImplicitReceiver =
+            AQLSyntax.typeOperationNames.contains(name)
+            || (cursor.implicitReceiverDepth > 0 && !AQLSyntax.standaloneFunctionNames.contains(name))
+        let maxChild = hasImplicitReceiver ? Swift.max(1, maxArgDepth) : maxArgDepth
+        lastDepth = try nodeDepth(maxChildDepth: maxChild, atPosition: namePos)
         return delegate.makeCall(
-            name: name, receiver: appliesToSelf ? implicitSelf : nil, arguments: arguments, origin: origin)
+            name: name, receiver: hasImplicitReceiver ? implicitSelf : nil, arguments: arguments, origin: origin)
     }
 }

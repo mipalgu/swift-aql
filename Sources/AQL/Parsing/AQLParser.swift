@@ -62,7 +62,36 @@ public struct AQLParser: Sendable {
     /// Text nested more deeply is reported as a diagnostic with the code
     /// ``AQLDiagnosticCode/nestingTooDeep`` instead of being read further. Without a limit, the
     /// parser reads nesting as deep as its stack allows.
+    ///
+    /// This limit is independent of ``maximumTreeDepth``. A caller that takes expressions from
+    /// untrusted text sets both: ``maximumNestingDepth`` bounds the parser's own recursion on
+    /// brackets and other nested constructs (which may build no expression node), while
+    /// ``maximumTreeDepth`` bounds everything that walks or releases the resulting tree.
     public var maximumNestingDepth: Int?
+
+    /// The greatest depth of the expression tree that the parser returns, or `nil` (the default)
+    /// for no limit.
+    ///
+    /// A node without child expressions (a literal, variable, type literal, enumeration literal,
+    /// empty collection literal, or bare call without receiver or arguments) has depth 1. Every
+    /// other node has depth 1 plus the greatest depth of its child expressions, where every
+    /// contained expression counts: operands, the source of a navigation or call, call
+    /// arguments, lambda bodies, `let` bindings and body, the three parts of `if`, elements of
+    /// collection literals, and interpolated parts. Parentheses build no node and do not add to
+    /// tree depth.
+    ///
+    /// At the point where a node deeper than this limit would be built, the parser stops and
+    /// reports one diagnostic with the code ``AQLDiagnosticCode/treeTooDeep`` positioned at the
+    /// token that would create the node, without constructing the deeper node. Any `Int` value
+    /// is accepted and stored as given; a limit below one allows no node.
+    ///
+    /// This limit is independent of ``maximumNestingDepth``. A caller that takes expressions from
+    /// untrusted text sets both: ``maximumNestingDepth`` bounds the parser's own recursion on
+    /// brackets and other nested constructs, while ``maximumTreeDepth`` bounds everything that
+    /// walks or releases the resulting tree. On a 512 KiB stack in a build without optimisation,
+    /// a limit of 64 keeps both releasing and `String(describing:)` of any parsed tree within a
+    /// safe margin.
+    public var maximumTreeDepth: Int?
 
     /// Creates a parser.
     public init() {}
@@ -72,6 +101,24 @@ public struct AQLParser: Sendable {
     /// - Parameter maximumNestingDepth: The deepest nesting to read, or `nil` for no limit.
     public init(maximumNestingDepth: Int?) {
         self.maximumNestingDepth = maximumNestingDepth
+    }
+
+    /// Creates a parser that builds expression trees of at most the given depth.
+    ///
+    /// - Parameter maximumTreeDepth: The greatest expression tree depth to build, or `nil` for
+    ///   no limit.
+    public init(maximumTreeDepth: Int?) {
+        self.maximumTreeDepth = maximumTreeDepth
+    }
+
+    /// Creates a parser with both a nesting depth limit and a tree depth limit.
+    ///
+    /// - Parameters:
+    ///   - maximumNestingDepth: The deepest nesting to read, or `nil` for no limit.
+    ///   - maximumTreeDepth: The greatest expression tree depth to build, or `nil` for no limit.
+    public init(maximumNestingDepth: Int?, maximumTreeDepth: Int?) {
+        self.maximumNestingDepth = maximumNestingDepth
+        self.maximumTreeDepth = maximumTreeDepth
     }
 
     /// Parses one expression from text.
@@ -103,6 +150,7 @@ public struct AQLParser: Sendable {
         var cursor = AQLTokenCursor(
             tokens: tokenisation.tokens.filter { !$0.isComment } + [endToken])
         cursor.maximumNestingDepth = maximumNestingDepth
+        cursor.maximumTreeDepth = maximumTreeDepth
 
         var expression: (any AQLExpression)?
         do {
@@ -212,8 +260,10 @@ public struct AQLParser: Sendable {
         _ cursor: inout AQLTokenCursor, _ delegate: inout Delegate,
         _ body: (inout AQLGrammar<Delegate>) throws -> Result
     ) throws -> Result {
+        let savedTreeDepth = cursor.enclosingTreeDepth
         var grammar = AQLGrammar(cursor: cursor, delegate: delegate)
         defer {
+            grammar.cursor.enclosingTreeDepth = savedTreeDepth
             cursor = grammar.cursor
             delegate = grammar.delegate
         }

@@ -67,12 +67,11 @@ struct AQLParserNestingTests {
         #expect(beyond.diagnostics.contains { $0.code == AQLDiagnosticCode.nestingTooDeep })
     }
 
-    @Test("a chain within the documented length is released safely")
-    func documentedSafeChain() {
-        let documentedLength = 4_000
-        let longestChain = Array(repeating: "x", count: documentedLength / 2).joined(separator: "+")
-        #expect(longestChain.utf8.count < documentedLength)
-        #expect(AQLParser().parse(longestChain).expression != nil)
+    @Test("a chain of two thousand operands is parsed and released safely")
+    func longChain() {
+        let operandCount = 2_000
+        let chain = Array(repeating: "x", count: operandCount).joined(separator: "+")
+        #expect(AQLParser().parse(chain).expression != nil)
     }
 
     @Test("a parser has no nesting limit unless given one")

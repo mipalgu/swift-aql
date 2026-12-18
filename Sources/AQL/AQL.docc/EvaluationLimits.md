@@ -1,6 +1,6 @@
 # Evaluating Untrusted Expressions
 
-Bound the work of evaluating expressions and the nesting of the text the parser reads.
+Bound the work of evaluating expressions, the nesting of the text the parser reads, and the depth of the expression trees it builds.
 
 ## Overview
 
@@ -12,7 +12,8 @@ multiplies the length of a name with every call, a chain of collection operation
 such as `let b = a + a, c = b + b, d = c + c in d` doubles a value with every binding. No limit
 on the text of an expression bounds such growth. An ``AQLExecutionContext`` with
 ``AQLEvaluationLimits`` bounds it while the expression is evaluated, and an ``AQLParser`` with
-a ``AQLParser/maximumNestingDepth`` bounds how deeply the text it reads may nest.
+``AQLParser/maximumNestingDepth`` and ``AQLParser/maximumTreeDepth`` bounds how deeply the
+text it reads may nest and how deep the resulting expression tree may grow.
 
 ### Limiting the work of evaluations
 
@@ -107,15 +108,14 @@ search, such as every object of the registered resources for `allInstances` and 
   ``AQLServiceTraits/usesRegularExpressions``).
 - **Services registered by clients**: the size of their results is charged, but not the work
   they do to compute them.
-- **Reading the text**: the time to split text into tokens grows with the square of the
-  length of its longest line. Bound the length of untrusted text before parsing it.
+- **Reading the text**: splitting text into tokens and parsing it are not charged to the work
+  limit. Bound the length of untrusted text before parsing it.
 - **Long chains of operators and navigations**: a chain such as `a + a + a` or `a.b.b.b` gives
-  an expression whose depth equals the length of the chain. The parser reads such a chain
-  without recursion, so its nesting limit does not bound it, but releasing a very deep
-  expression recurses once for each level and can exhaust the stack of the thread that
-  releases it. Bound the length of untrusted text before parsing it: with at most 4,000
-  characters, no chain is deeper than 2,000 levels, which a thread with a 512 KiB stack
-  releases even in a build without optimisation.
+  an expression tree whose depth equals the length of the chain. The parser reads such a chain
+  without recursion, so ``AQLParser/maximumNestingDepth`` does not bound it; set
+  ``AQLParser/maximumTreeDepth`` to bound the depth of the tree the parser builds. Releasing a
+  tree and `String(describing:)` of a tree recurse once per level and are bounded only by the
+  tree depth.
 - **Values given to the context**: values bound to variables by the caller and values read
   from the models are not measured, neither for their size nor for their nesting.
 
@@ -137,7 +137,7 @@ stops with ``AQLExecutionError/valueDepthLimitExceeded(maximumValueDepth:)``. Th
 with the level or two that one operation can add, within a tenth of a 512 KiB stack in a build
 without optimisation. A depth below one allows no collection at all.
 
-### Limiting the nesting of parsed text
+### Limiting the nesting of parsed text and the depth of expression trees
 
 The parser reads nested expressions by recursion, so text that nests deeply enough exhausts
 the stack of the thread that parses it, which ends the process. An
@@ -151,6 +151,24 @@ text. On a thread with a 512 KiB stack, a build without optimisation reads about
 of nested brackets, lambdas, conditionals and collection literals, so a limit of 20 leaves a
 margin there for the frames of the caller; optimised builds and the main thread read several
 times as many.
+
+Chains of operators and navigations build deep expression trees without recursing in the
+parser. Releasing a tree and `String(describing:)` of a tree recurse once per level and are
+bounded only by the tree depth. An ``AQLParser`` created with
+``AQLParser/init(maximumTreeDepth:)`` or
+``AQLParser/init(maximumNestingDepth:maximumTreeDepth:)`` refuses to build a node deeper than
+``AQLParser/maximumTreeDepth`` and reports one diagnostic with the code
+``AQLDiagnosticCode/treeTooDeep`` at the offending token. A host that reads its own tokens
+sets ``AQLTokenCursor/maximumTreeDepth`` on its cursor. A node without child expressions has
+depth 1, and any other node has depth 1 plus the greatest depth of its child expressions;
+parentheses build no node. On a thread with a 512 KiB stack in a build without optimisation, a
+tree depth limit of 64 keeps both releasing and `String(describing:)` of any parsed tree within
+a margin of ten.
+
+The two limits are independent. A caller that reads expressions from untrusted text sets both:
+``AQLParser/maximumNestingDepth`` bounds the parser's own recursion on brackets and other
+nested constructs, while ``AQLParser/maximumTreeDepth`` bounds everything that walks or
+releases the resulting expression tree.
 
 ### Services and operators by trait
 
@@ -348,11 +366,14 @@ value), take no iterator. Of the services without an expression node of their ow
 - ``AQLExecutionError/workLimitExceeded(maximumWork:)``
 - ``AQLExecutionError/valueDepthLimitExceeded(maximumValueDepth:)``
 
-### Nesting
+### Nesting and tree depth
 
 - ``AQLParser/maximumNestingDepth``
+- ``AQLParser/maximumTreeDepth``
 - ``AQLTokenCursor/maximumNestingDepth``
+- ``AQLTokenCursor/maximumTreeDepth``
 - ``AQLDiagnosticCode/nestingTooDeep``
+- ``AQLDiagnosticCode/treeTooDeep``
 
 ### Traits
 

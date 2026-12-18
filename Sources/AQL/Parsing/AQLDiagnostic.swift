@@ -34,6 +34,9 @@ public enum AQLDiagnosticCode {
     /// Expressions are nested more deeply than ``AQLParser/maximumNestingDepth`` allows.
     public static let nestingTooDeep = "aql.nestingTooDeep"
 
+    /// The expression tree is deeper than ``AQLParser/maximumTreeDepth`` allows.
+    public static let treeTooDeep = "aql.treeTooDeep"
+
     /// A dot call on a collection reached an element without the service, which the
     /// collection itself has.
     ///

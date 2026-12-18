@@ -70,46 +70,117 @@ public struct AQLTreePrinter: Sendable {
         }
     }
 
+    /// An item pending emission in ``print(_:)``.
+    private enum WorkItem {
+        /// Literal text to append directly to the output.
+        case text(String)
+        /// An expression node to expand.
+        case expression(any AQLExpression)
+    }
+
+    /// Pushes an optional child expression onto the work list, or `-` when absent.
+    private func pushOptional(_ expression: (any AQLExpression)?, onto stack: inout [WorkItem]) {
+        if let expression {
+            stack.append(.expression(expression))
+        } else {
+            stack.append(.text("-"))
+        }
+    }
+
+    /// Pushes a bracketed comma-separated list of child expressions onto the work list.
+    private func pushList(_ expressions: [any AQLExpression], onto stack: inout [WorkItem]) {
+        stack.append(.text("]"))
+        for index in expressions.indices.reversed() {
+            stack.append(.expression(expressions[index]))
+            if index > expressions.startIndex {
+                stack.append(.text(", "))
+            }
+        }
+        stack.append(.text("["))
+    }
+
     /// Prints an expression tree.
     ///
     /// - Parameter expression: The root of the tree.
     /// - Returns: The tree on one line.
     public func print(_ expression: any AQLExpression) -> String {
-        switch expression {
-        case let node as AQLVariableExpression:
-            return "var(\(node.name))"
-        case let node as AQLNavigationExpression:
-            return "nav(\(print(node.source)), \(node.property), nullSafe: \(node.isNullSafe))"
-        case let node as AQLLiteralExpression:
-            return "lit(\(literal(node.value)))"
-        case let node as AQLStringInterpolationExpression:
-            return "interpolation(parts: \(node.parts.count))"
-        case let node as AQLCallExpression:
-            return "call(\(optional(node.source)), \(node.methodName), arrow: \(node.usesArrow), "
-                + "args: \(list(node.arguments)))"
-        case let node as AQLCollectionExpression:
-            return "collection(\(node.operation.rawValue), \(print(node.source)), "
-                + "iterator: \(node.iterator ?? "-"), body: \(optional(node.body)))"
-        case let node as AQLBinaryExpression:
-            return "binary(\(node.op.rawValue), \(print(node.left)), \(print(node.right)))"
-        case let node as AQLUnaryExpression:
-            return "unary(\(node.op.rawValue), \(print(node.operand)))"
-        case let node as AQLConditionalExpression:
-            return "if(\(print(node.condition)), \(print(node.thenExpression)), "
-                + "\(print(node.elseExpression)))"
-        case let node as AQLLetExpression:
-            let bindings = node.bindings.map { "\($0.0)=\(print($0.1))" }.joined(separator: ", ")
-            return "let([\(bindings)], \(print(node.body)))"
-        case let node as AQLLambdaExpression:
-            return "lambda(\(node.iterators.joined(separator: ",")), \(print(node.body)))"
-        case let node as AQLCollectionLiteralExpression:
-            return "literalCollection(\(node.kind.rawValue), \(list(node.elements)))"
-        case let node as AQLEnumLiteralExpression:
-            return "enum(\(node.packageName ?? "-"), \(node.enumName), \(node.literal))"
-        case let node as AQLTypeLiteralExpression:
-            return "type(\(node.packageName ?? "-"), \(node.typeName))"
-        default:
-            return hook?(expression, self) ?? "unknown(\(type(of: expression)))"
+        var output = ""
+        var stack: [WorkItem] = [.expression(expression)]
+        while let item = stack.popLast() {
+            switch item {
+            case .text(let piece):
+                output += piece
+            case .expression(let current):
+                switch current {
+                case let node as AQLVariableExpression:
+                    output += "var(\(node.name))"
+                case let node as AQLNavigationExpression:
+                    output += "nav("
+                    stack.append(.text(", \(node.property), nullSafe: \(node.isNullSafe))"))
+                    stack.append(.expression(node.source))
+                case let node as AQLLiteralExpression:
+                    output += "lit(\(literal(node.value)))"
+                case let node as AQLStringInterpolationExpression:
+                    output += "interpolation(parts: \(node.parts.count))"
+                case let node as AQLCallExpression:
+                    output += "call("
+                    stack.append(.text(")"))
+                    pushList(node.arguments, onto: &stack)
+                    stack.append(.text(", \(node.methodName), arrow: \(node.usesArrow), args: "))
+                    pushOptional(node.source, onto: &stack)
+                case let node as AQLCollectionExpression:
+                    output += "collection(\(node.operation.rawValue), "
+                    stack.append(.text(")"))
+                    pushOptional(node.body, onto: &stack)
+                    stack.append(.text(", iterator: \(node.iterator ?? "-"), body: "))
+                    stack.append(.expression(node.source))
+                case let node as AQLBinaryExpression:
+                    output += "binary(\(node.op.rawValue), "
+                    stack.append(.text(")"))
+                    stack.append(.expression(node.right))
+                    stack.append(.text(", "))
+                    stack.append(.expression(node.left))
+                case let node as AQLUnaryExpression:
+                    output += "unary(\(node.op.rawValue), "
+                    stack.append(.text(")"))
+                    stack.append(.expression(node.operand))
+                case let node as AQLConditionalExpression:
+                    output += "if("
+                    stack.append(.text(")"))
+                    stack.append(.expression(node.elseExpression))
+                    stack.append(.text(", "))
+                    stack.append(.expression(node.thenExpression))
+                    stack.append(.text(", "))
+                    stack.append(.expression(node.condition))
+                case let node as AQLLetExpression:
+                    output += "let(["
+                    stack.append(.text(")"))
+                    stack.append(.expression(node.body))
+                    stack.append(.text("], "))
+                    for index in node.bindings.indices.reversed() {
+                        stack.append(.expression(node.bindings[index].1))
+                        stack.append(.text("\(node.bindings[index].0)="))
+                        if index > node.bindings.startIndex {
+                            stack.append(.text(", "))
+                        }
+                    }
+                case let node as AQLLambdaExpression:
+                    output += "lambda(\(node.iterators.joined(separator: ",")), "
+                    stack.append(.text(")"))
+                    stack.append(.expression(node.body))
+                case let node as AQLCollectionLiteralExpression:
+                    output += "literalCollection(\(node.kind.rawValue), "
+                    stack.append(.text(")"))
+                    pushList(node.elements, onto: &stack)
+                case let node as AQLEnumLiteralExpression:
+                    output += "enum(\(node.packageName ?? "-"), \(node.enumName), \(node.literal))"
+                case let node as AQLTypeLiteralExpression:
+                    output += "type(\(node.packageName ?? "-"), \(node.typeName))"
+                default:
+                    output += hook?(current, self) ?? "unknown(\(type(of: current)))"
+                }
+            }
         }
+        return output
     }
 }
